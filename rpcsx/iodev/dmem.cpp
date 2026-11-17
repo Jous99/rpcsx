@@ -42,6 +42,12 @@ DmemDevice::~DmemDevice() {
 orbis::ErrorCode DmemDevice::mmap(void **address, std::uint64_t len,
                                   std::int32_t prot, std::int32_t flags,
                                   std::int64_t directMemoryStart) {
+  if (len == 0) {
+    // FreeBSD rejects empty mappings. Mapping an empty range corrupted the VM
+    // area table (assert disabled in release) and aborted the process.
+    return orbis::ErrorCode::INVAL;
+  }
+
   if (prot == 0) {
     // hack
     // fixme: implement protect for pid

@@ -781,6 +781,12 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
   std::println(stderr, "vm::map(addr = {}, len = {}, prot = {}, flags = {})",
                addr, len, mapProtToString(prot), mapFlagsToString(flags));
 
+  if (len == 0) {
+    // An empty range corrupts the area table (MemoryTable::map requires
+    // begin < end); fail like FreeBSD mmap does with EINVAL.
+    return MAP_FAILED;
+  }
+
   len = rx::alignUp(len, kPageSize);
   auto pagesCount = (len + (kPageSize - 1)) >> kPageShift;
   auto hitAddress = reinterpret_cast<std::uint64_t>(addr);
