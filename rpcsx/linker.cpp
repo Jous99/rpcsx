@@ -359,6 +359,66 @@ void rx::linker::override(std::string originalModuleName,
       std::move(replacedModulePath);
 }
 
+// libkernel reads the CPU signature with a native `cpuid` (leaf 1) and caches
+// `eax & 0xfffffff0` in a global:
+//
+//   mov $1,%eax ; cpuid ; and $0xfffffff0,%eax ; mov %eax,<global>(%rip)
+//
+// Guest code runs on the host CPU, so it saw the host's signature. System
+// daemons check for the PS4 APU (SceVencProxy exits unless the family/model is
+// 0x710f00 "Liverpool" or 0x740f00 "Neo"), and its exit made SceSysCore shut
+// the system down. Pre-fill the cache with the base PS4 signature so libkernel
+// never runs cpuid. Matches the exact instruction sequence only.
+static void presetPs4CpuSignature(orbis::Module *module) {
+  static constexpr std::uint8_t kPrefix[] = {
+      0xb8, 0x01, 0x00, 0x00, 0x00, // mov $1,%eax
+      0x0f, 0xa2,                   // cpuid
+  };
+  // `and $0xfffffff0,%eax` in its imm32 and sign-extended imm8 encodings.
+  static constexpr std::uint8_t kAndImm32[] = {0x25, 0xf0, 0xff, 0xff, 0xff};
+  static constexpr std::uint8_t kAndImm8[] = {0x83, 0xe0, 0xf0};
+  static constexpr std::uint8_t kStoreRip[] = {0x89, 0x05}; // mov %eax,(rip)
+  constexpr std::uint32_t kPs4CpuSignature = 0x00710f10; // Liverpool
+  constexpr std::size_t kMaxLength =
+      sizeof(kPrefix) + sizeof(kAndImm32) + sizeof(kStoreRip) + 4;
+
+  for (std::uint32_t i = 0; i < module->segmentCount; ++i) {
+    auto &segment = module->segments[i];
+    if ((segment.prot & PF_X) == 0 || segment.size < kMaxLength) {
+      continue;
+    }
+
+    auto begin = static_cast<const std::uint8_t *>(segment.addr);
+    auto end = begin + segment.size - kMaxLength;
+    for (auto it = begin; it < end; ++it) {
+      if (std::memcmp(it, kPrefix, sizeof(kPrefix)) != 0) {
+        continue;
+      }
+
+      auto andInsn = it + sizeof(kPrefix);
+      const std::uint8_t *store = nullptr;
+      if (std::memcmp(andInsn, kAndImm32, sizeof(kAndImm32)) == 0) {
+        store = andInsn + sizeof(kAndImm32);
+      } else if (std::memcmp(andInsn, kAndImm8, sizeof(kAndImm8)) == 0) {
+        store = andInsn + sizeof(kAndImm8);
+      }
+      if (store == nullptr ||
+          std::memcmp(store, kStoreRip, sizeof(kStoreRip)) != 0) {
+        continue;
+      }
+
+      std::int32_t disp;
+      std::memcpy(&disp, store + sizeof(kStoreRip), sizeof(disp));
+      auto nextInstruction = store + sizeof(kStoreRip) + sizeof(disp);
+      auto cache = const_cast<std::uint8_t *>(nextInstruction + disp);
+      std::memcpy(cache, &kPs4CpuSignature, sizeof(kPs4CpuSignature));
+      std::fprintf(stderr, "linker: preset PS4 cpuid signature cache at %p\n",
+                   static_cast<void *>(cache));
+      return; // one cache per module
+    }
+  }
+}
+
 rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
                                               orbis::Process *process) {
   rx::Ref<orbis::Module> result{orbis::knew<orbis::Module>()};
@@ -929,6 +989,8 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
       }
     }
   }
+
+  presetPs4CpuSignature(result.get());
 
   if (pltRelocations != nullptr && pltRelocationCount > 0) {
     result->pltRelocations.reserve(pltRelocationCount);
