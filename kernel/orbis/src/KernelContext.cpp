@@ -138,7 +138,15 @@ void Thread::setSigMask(SigSet newSigMask) {
   }
 }
 
-void Thread::where() { tproc->ops->where(this); }
+void Thread::where() {
+  // Symbolized backtraces are expensive and were printed after many routine
+  // log lines (over half of all log output); only emit them when tracing.
+  if (logs_level.load(std::memory_order::relaxed) < LogLevel::Trace) {
+    return;
+  }
+
+  tproc->ops->where(this);
+}
 
 bool Thread::unblock() {
   std::uint32_t prev = interruptedMtx.exchange(0, std::memory_order::relaxed);

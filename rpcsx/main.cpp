@@ -884,7 +884,39 @@ static orbis::SysResult launchDaemon(orbis::Thread *thread, std::string path,
   std::abort();
 }
 
+// RPCSX_LOG_LEVEL=fatal|error|todo|success|warning|notice|trace selects the
+// kernel log verbosity (default: notice). Lower levels make the system run
+// noticeably smoother; "trace" also enables per-call backtraces.
+static void applyLogLevelFromEnv() {
+  auto value = std::getenv("RPCSX_LOG_LEVEL");
+  if (value == nullptr) {
+    return;
+  }
+
+  static constexpr std::pair<std::string_view, orbis::LogLevel> kLevels[] = {
+      {"always", orbis::LogLevel::Always},
+      {"fatal", orbis::LogLevel::Fatal},
+      {"error", orbis::LogLevel::Error},
+      {"todo", orbis::LogLevel::Todo},
+      {"success", orbis::LogLevel::Success},
+      {"warning", orbis::LogLevel::Warning},
+      {"notice", orbis::LogLevel::Notice},
+      {"trace", orbis::LogLevel::Trace},
+  };
+
+  for (auto &[name, level] : kLevels) {
+    if (name == value) {
+      orbis::logs_level.store(level, std::memory_order::relaxed);
+      return;
+    }
+  }
+
+  std::println(stderr, "RPCSX_LOG_LEVEL: unknown level '{}'", value);
+}
+
 int main(int argc, const char *argv[]) {
+  applyLogLevelFromEnv();
+
   if (argc == 2) {
     if (std::strcmp(argv[1], "-h") == 0 ||
         std::strcmp(argv[1], "--help") == 0) {
