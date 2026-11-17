@@ -588,6 +588,26 @@ static orbis::ErrorCode dce_ioctl(orbis::File *file, std::uint64_t request,
     return {};
   }
 
+  if (request == 0xc020820e) {
+    // Query of the DCE control memory, used by SceVencProxy: it maps
+    // `size` bytes of direct memory at `dmemOffset` (GPU-readable) and
+    // fails with error 0x213 if the size is 0.
+    struct Args {
+      orbis::uint64_t dmemOffset;
+      orbis::uint64_t unk0;
+      orbis::uint64_t unk1;
+      orbis::uint32_t size;
+      orbis::uint32_t unk2;
+    };
+    static_assert(sizeof(Args) == 0x20);
+
+    initDceMemory(device);
+    auto args = reinterpret_cast<Args *>(argp);
+    args->dmemOffset = device->dmemOffset;
+    args->size = kDceControlMemorySize;
+    return {};
+  }
+
   // 0xc0188213 - color conversion
   // Unknown requests used to __builtin_trap(), killing the caller. For system
   // daemons (e.g. SceVencProxy, request 0xc020820e) dying makes SceSysCore

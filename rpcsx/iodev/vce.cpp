@@ -3,6 +3,8 @@
 #include "orbis/file.hpp"
 #include "orbis/thread/Thread.hpp"
 #include "orbis/utils/Logs.hpp"
+#include <cstddef>
+#include <cstring>
 
 struct VCEFile : orbis::File {};
 
@@ -14,9 +16,23 @@ static orbis::ErrorCode vce_ioctl(orbis::File *file, std::uint64_t request,
     *reinterpret_cast<std::uint32_t *>(argp) = 0x700;
     return {};
 
-  case 0x80488401:
+  case 0x80488401: {
     auto unkAddress = *reinterpret_cast<std::uint64_t *>(argp);
     ORBIS_LOG_ERROR(__FUNCTION__, request, unkAddress);
+    return {};
+  }
+
+  case 0xc0188402: {
+    // Open/create an encoder session. SceVencProxy initializes the u32 at
+    // offset 0x10 to -1 and stores it as its session handle on success, so
+    // a valid handle has to be returned there.
+    auto handle = reinterpret_cast<std::byte *>(argp) + 0x10;
+    std::uint32_t sessionId = 1;
+    std::memcpy(handle, &sessionId, sizeof(sessionId));
+    return {};
+  }
+
+  case 0xc0608407: // encoder status/query: success with the input unchanged
     return {};
   }
 
