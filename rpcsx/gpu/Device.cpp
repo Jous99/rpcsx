@@ -434,9 +434,12 @@ void Device::start() {
             [GLFW_GAMEPAD_BUTTON_Y] = kPadBtnTriangle,
             [GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] = kPadBtnL1,
             [GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = kPadBtnR1,
-            [GLFW_GAMEPAD_BUTTON_BACK] = 0,
+            // Share/Back has no PS4 pad bit; use it as the touchpad click.
+            [GLFW_GAMEPAD_BUTTON_BACK] = kPadBtnTouchPad,
             [GLFW_GAMEPAD_BUTTON_START] = kPadBtnOptions,
-            [GLFW_GAMEPAD_BUTTON_GUIDE] = 0,
+            // The PS button: needed e.g. on the "connect the DUALSHOCK 4,
+            // then press the PS button" system screen.
+            [GLFW_GAMEPAD_BUTTON_GUIDE] = kPadBtnPs,
             [GLFW_GAMEPAD_BUTTON_LEFT_THUMB] = kPadBtnL3,
             [GLFW_GAMEPAD_BUTTON_RIGHT_THUMB] = kPadBtnR3,
             [GLFW_GAMEPAD_BUTTON_DPAD_UP] = kPadBtnUp,
@@ -448,6 +451,12 @@ void Device::start() {
           if (gpState.buttons[i] == GLFW_PRESS) {
             kbPadState.buttons |= gpmap[i];
           }
+        }
+
+        // Keep Escape as a PS button fallback while a gamepad is active (some
+        // pads/drivers don't expose the guide button).
+        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
+          kbPadState.buttons |= kPadBtnPs;
         }
       }
     } else {
