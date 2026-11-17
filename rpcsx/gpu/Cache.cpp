@@ -152,7 +152,59 @@ shader::eval::Value Cache::ShaderResources::eval(shader::ir::Value op) {
     return eval(op.getOperand(1)) + eval(op.getOperand(2));
   }
 
+  // s_buffer_load_dword*(type, memoryLocationHint, vbuffer, offset): resource
+  // descriptors (T#/S#/V#) fetched through a buffer. Mirrors
+  // S_BUFFER_LOAD_DWORD in rdna.glsl: base = V#.base & ~3, offset in bytes.
+  int bufferLoadDwords = 0;
+  if (op == ir::smrd::BUFFER_LOAD_DWORD) {
+    bufferLoadDwords = 1;
+  } else if (op == ir::smrd::BUFFER_LOAD_DWORDX2) {
+    bufferLoadDwords = 2;
+  } else if (op == ir::smrd::BUFFER_LOAD_DWORDX4) {
+    bufferLoadDwords = 4;
+  } else if (op == ir::smrd::BUFFER_LOAD_DWORDX8) {
+    bufferLoadDwords = 8;
+  } else if (op == ir::smrd::BUFFER_LOAD_DWORDX16) {
+    bufferLoadDwords = 16;
+  }
+
+  if (bufferLoadDwords != 0) {
+    auto vbuffer = eval(op.getOperand(2)).as<u32vec4>();
+    auto offset = eval(op.getOperand(3)).zExtScalar();
+    if (!vbuffer || !offset) {
+      return {};
+    }
+
+    std::uint64_t base = (static_cast<std::uint64_t>((*vbuffer)[0]) |
+                          (static_cast<std::uint64_t>((*vbuffer)[1] & 0xfff)
+                           << 32)) &
+                         ~std::uint64_t(3);
+    std::uint64_t address = base + (*offset & ~std::uint64_t(3));
+
+    switch (bufferLoadDwords) {
+    case 1:
+      return readPointer<std::uint32_t>(address);
+    case 2:
+      return readPointer<u32vec2>(address);
+    case 4:
+      return readPointer<u32vec4>(address);
+    case 8:
+      return readPointer<std::array<std::uint32_t, 8>>(address);
+    default:
+      return readPointer<std::array<std::uint32_t, 16>>(address);
+    }
+  }
+
   return Evaluator::eval(op);
+}
+
+// Reject resources whose memory is not GPU-readable for this process; the
+// draw that needs them is skipped (see amdgpu::draw) instead of faulting.
+static void requireReadable(Cache::Tag *tag, const char *kind,
+                            std::uint64_t address, std::uint64_t size) {
+  if (!tag->getDevice()->isGpuRangeReadable(tag->getVmId(), address, size)) {
+    throw InvalidGpuResource{kind, tag->getVmId(), address, size};
+  }
 }
 
 void Cache::ShaderResources::loadResources(
@@ -194,6 +246,13 @@ void Cache::ShaderResources::loadResources(
                 sizeof(std::uint32_t));
     std::memcpy(reinterpret_cast<std::uint32_t *>(&buffer) + 3, &*word3,
                 sizeof(std::uint32_t));
+
+    if (buffer.size() != 0) {
+      // V# sizes are often declared far larger than what is accessed
+      // (num_records = max), so only the start of the buffer is checked.
+      requireReadable(cacheTag, "buffer", buffer.address(),
+                      sizeof(std::uint32_t));
+    }
 
     if (auto it = bufferMemoryTable.queryArea(buffer.address());
         it != bufferMemoryTable.end() &&
@@ -254,6 +313,8 @@ void Cache::ShaderResources::loadResources(
         tbuffer.width + 1, tbuffer.height + 1, tbuffer.depth + 1,
         tbuffer.pitch + 1, 0, tbuffer.last_array + 1, 0, tbuffer.last_level + 1,
         tbuffer.pow2pad != 0);
+    requireReadable(cacheTag, "image buffer", tbuffer.address(),
+                    info.totalTiledSize);
 
     if (auto it = imageMemoryTable.queryArea(tbuffer.address());
         it != imageMemoryTable.end() &&
@@ -309,6 +370,16 @@ void Cache::ShaderResources::loadResources(
                   sizeof(std::uint32_t));
       std::memcpy(reinterpret_cast<std::uint32_t *>(&tbuffer) + 7, &*word7,
                   sizeof(std::uint32_t));
+    }
+
+    {
+      auto textureInfo = computeSurfaceInfo(
+          getDefaultTileModes()[tbuffer.tiling_idx], tbuffer.type,
+          tbuffer.dfmt, tbuffer.width + 1, tbuffer.height + 1,
+          tbuffer.depth + 1, tbuffer.pitch + 1, 0, tbuffer.last_array + 1, 0,
+          tbuffer.last_level + 1, tbuffer.pow2pad != 0);
+      requireReadable(cacheTag, "texture", tbuffer.address(),
+                      textureInfo.totalTiledSize);
     }
 
     std::vector<amdgpu::Cache::ImageView> *resources = nullptr;

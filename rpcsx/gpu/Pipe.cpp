@@ -8,14 +8,79 @@
 #include "rx/print.hpp"
 #include "vk.hpp"
 #include <bit>
+#include <chrono>
 #include <cstdio>
 #include <mutex>
 #include <rx/bits.hpp>
 #include <rx/die.hpp>
 #include <rx/format.hpp>
+#include <unordered_map>
 #include <vulkan/vulkan_core.h>
 
 using namespace amdgpu;
+
+namespace {
+// Debug aid: a PM4 handler returning false means "retry later". When the same
+// packet keeps a ring blocked for too long, report it once so a GPU hang can
+// be traced to the exact packet (and, for WAIT_REG_MEM, the awaited value).
+struct RingStall {
+  std::chrono::steady_clock::time_point since;
+  bool reported = false;
+};
+
+std::unordered_map<const void *, RingStall> g_ringStalls;
+constexpr auto kRingStallReportDelay = std::chrono::seconds(2);
+
+// rptr points at volatile ring memory; only its address is used as the key.
+const void *ringStallKey(const Ring &ring) {
+  return const_cast<const std::uint32_t *>(ring.rptr);
+}
+
+void reportRingStall(const Ring &ring, int cp, std::uint32_t op) {
+  auto now = std::chrono::steady_clock::now();
+  auto [it, inserted] =
+      g_ringStalls.try_emplace(ringStallKey(ring), RingStall{now});
+  auto &stall = it->second;
+  if (stall.reported || now - stall.since < kRingStallReportDelay) {
+    return;
+  }
+  stall.reported = true;
+
+  auto name = gnm::pm4OpcodeToString(op);
+  std::println(stderr,
+               "gpu stall: ring level {} cp {} (-1 = compute/hp queue) vmId {} "
+               "stuck on {} (op {:#x}) "
+               "rptr {} for {}s",
+               ring.indirectLevel, cp, ring.vmId, name ? name : "?", op,
+               (const void *)ring.rptr,
+               std::chrono::duration_cast<std::chrono::seconds>(now -
+                                                                stall.since)
+                   .count());
+
+  if (op == gnm::IT_WAIT_REG_MEM) {
+    auto memSpace = rx::getBit(ring.rptr[1], 4);
+    auto function = rx::getBits(ring.rptr[1], 2, 0);
+    auto addressLo = ring.rptr[2];
+    auto addressHi = ring.rptr[3] & ((1 << 16) - 1);
+    if (memSpace == 0) {
+      std::println(stderr,
+                   "  WAIT_REG_MEM register {:#x} function {} ref {:#x} mask "
+                   "{:#x}",
+                   addressLo & ((1 << 16) - 1), function, ring.rptr[4],
+                   ring.rptr[5]);
+    } else {
+      auto address =
+          (addressLo & ~3) | (static_cast<std::uint64_t>(addressHi) << 32);
+      auto value =
+          *RemoteMemory{ring.vmId}.getPointer<std::uint32_t>(address);
+      std::println(stderr,
+                   "  WAIT_REG_MEM memory {:#x} function {} ref {:#x} mask "
+                   "{:#x} current {:#x}",
+                   address, function, ring.rptr[4], ring.rptr[5], value);
+    }
+  }
+}
+} // namespace
 
 enum GraphicsCoreEvent {
   kGcEventCompute0RelMem = 0x00,
@@ -158,10 +223,15 @@ bool ComputePipe::processRing(Ring &ring) {
 
         auto handler = commandHandlers[op];
         if (!(this->*handler)(ring)) {
+          reportRingStall(ring, /*cp=*/-1, op);
           if (ring.rptrReportLocation != nullptr) {
             *ring.rptrReportLocation = ring.rptr - ring.base;
           }
           return false;
+        }
+
+        if (!g_ringStalls.empty()) {
+          g_ringStalls.erase(ringStallKey(ring));
         }
 
         ring.rptr += len;
@@ -834,18 +904,33 @@ void GraphicsPipe::processRing(Ring &ring) {
       auto op = rx::getBits(header, 15, 8);
       auto len = rx::getBits(header, 29, 16) + 2;
 
-      // if (auto str = gnm::pm4OpcodeToString(op)) {
-      //   std::println(stderr, "queue {}: {}", ring.indirectLevel, str);
-      // } else {
-      //   std::println(stderr, "queue {}: {:x}", ring.indirectLevel, op);
-      // }
+      // Debug aid: RPCSX_TRACE_PM4=1 prints every graphics packet processed.
+      static const bool tracePm4 = std::getenv("RPCSX_TRACE_PM4") != nullptr;
+      if (tracePm4) {
+        auto str = gnm::pm4OpcodeToString(op);
+        if (op == gnm::IT_EVENT_WRITE_EOP) {
+          std::println(stderr,
+                       "pm4 vm {} level {}: {} intSel {} dataSel {} data {:#x}",
+                       ring.vmId, ring.indirectLevel, str,
+                       rx::getBits(ring.rptr[3], 25, 24),
+                       rx::getBits(ring.rptr[3], 31, 29), ring.rptr[4]);
+        } else {
+          std::println(stderr, "pm4 vm {} level {}: {} ({:#x})", ring.vmId,
+                       ring.indirectLevel, str ? str : "?", op);
+        }
+      }
 
       if (op == gnm::IT_COND_EXEC) {
         std::println("unimplemented COND_EXEC");
       } else {
         auto handler = commandHandlers[cp][op];
         if (!(this->*handler)(ring)) {
+          reportRingStall(ring, cp, op);
           return;
+        }
+
+        if (!g_ringStalls.empty()) {
+          g_ringStalls.erase(ringStallKey(ring));
         }
       }
 
@@ -862,6 +947,29 @@ void GraphicsPipe::processRing(Ring &ring) {
     if (type == 2) {
       ++ring.rptr;
       continue;
+    }
+
+    {
+      // Dump the surrounding ring contents so a misparsed stream can be told
+      // apart from a genuine packet type that is not emulated yet.
+      using Ptr = volatile std::uint32_t *;
+      Ptr rptr = ring.rptr;
+      Ptr base = ring.base;
+      Ptr wptr = ring.wptr;
+      Ptr begin = std::max<Ptr>(rptr - 24, base);
+      Ptr end = std::min<Ptr>(rptr + 8, wptr);
+      std::println(stderr, "pm4 dump around rptr (register {:#x} = {}):",
+                   rx::getBits(header, 15, 0),
+                   gnm::mmio::registerName(rx::getBits(header, 15, 0)));
+      for (auto it = begin; it < end; ++it) {
+        std::uint32_t dw = *it;
+        auto t = rx::getBits(dw, 31, 30);
+        auto name = t == 3 ? gnm::pm4OpcodeToString(rx::getBits(dw, 15, 8))
+                           : nullptr;
+        std::println(stderr, "  {}[{:+}] {:08x}{}{}", it == ring.rptr ? ">" : " ",
+                     it - ring.rptr, dw, name ? "  type3 " : "",
+                     name ? name : "");
+      }
     }
 
     rx::die("unexpected pm4 packet type {}, ring {}, header {}, rptr {}, wptr "
@@ -1239,6 +1347,12 @@ bool GraphicsPipe::indirectBufferConst(Ring &ring) {
     vmId = ring.vmId;
   }
 
+  if (!device->isVmIdAlive(vmId)) {
+    std::println(stderr, "gpu: skipping CE indirect buffer of dead vmId {}",
+                 vmId);
+    return true;
+  }
+
   auto rptr = RemoteMemory{vmId}.getPointer<std::uint32_t>(address);
   setCeQueue(Ring::createFromRange(vmId, rptr, ibSize));
   return true;
@@ -1255,6 +1369,12 @@ bool GraphicsPipe::indirectBuffer(Ring &ring) {
   if (ring.indirectLevel != 0) {
     vmId = ring.vmId;
   }
+  if (!device->isVmIdAlive(vmId)) {
+    std::println(stderr, "gpu: skipping indirect buffer of dead vmId {}",
+                 vmId);
+    return true;
+  }
+
   auto rptr = RemoteMemory{vmId}.getPointer<std::uint32_t>(address);
   setDeQueue(Ring::createFromRange(vmId, rptr, ibSize), ring.indirectLevel + 1);
   return true;

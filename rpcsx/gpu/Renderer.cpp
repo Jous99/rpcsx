@@ -150,6 +150,20 @@ static VkPrimitiveTopology toVkPrimitiveType(gnm::PrimitiveType type) {
   }
 }
 
+// Logs draws dropped because they reference memory the process has not mapped
+// GPU-readable (first few in full, then a running count).
+static void reportSkippedDraw(const amdgpu::InvalidGpuResource &invalid) {
+  static std::uint64_t skipped = 0;
+  ++skipped;
+  if (skipped <= 10 || skipped % 1000 == 0) {
+    std::println(stderr,
+                 "gpu: skipped draw #{}: {} at {:#x} size {:#x} not readable "
+                 "for vmId {}",
+                 skipped, invalid.kind, invalid.address, invalid.size,
+                 invalid.vmId);
+  }
+}
+
 void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
                   std::uint32_t vertexCount, std::uint32_t firstInstance,
                   std::uint32_t instanceCount, std::uint64_t indiciesAddress,
@@ -439,6 +453,19 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
 
   if (indiciesAddress == 0) {
     indexCount = vertexCount;
+  } else if (vertexCount == 0 || indexCount == 0) {
+    // Indexed draw with no indices (or a zero-sized index buffer): nothing to
+    // render, and a zero-sized buffer range would yield a null cache entry.
+    return;
+  } else {
+    auto indexSize =
+        pipe.uConfig.vgtIndexType == gnm::IndexType::Int32 ? 4u : 2u;
+    auto indexBytes =
+        (static_cast<std::uint64_t>(indexOffset) + indexCount) * indexSize;
+    if (!pipe.device->isGpuRangeReadable(vmId, indiciesAddress, indexBytes)) {
+      reportSkippedDraw({"index buffer", vmId, indiciesAddress, indexBytes});
+      return;
+    }
   }
 
   auto indexBuffer = cacheTag.getIndexBuffer(
@@ -452,6 +479,9 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
   auto descriptorSets = cacheTag.getDescriptorSets();
   Cache::Shader vertexShader;
 
+  // Shader resources (textures, buffers) are resolved here, before any
+  // rendering is recorded, so a draw with bad descriptors can be dropped.
+  try {
   if (pipe.context.vgtShaderStagesEn.vsEn == amdgpu::VsStage::VsReal) {
     gnm::PrimitiveType vsPrimType = {};
     if (indexBuffer.handle == VK_NULL_HANDLE &&
@@ -478,6 +508,10 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
         pixelShader.handle != nullptr
             ? pixelShader.handle
             : getFillRedFragShader(*cacheTag.getCache());
+  }
+  } catch (const InvalidGpuResource &invalid) {
+    reportSkippedDraw(invalid);
+    return;
   }
 
   if (pipe.uConfig.vgtPrimitiveType == gnm::PrimitiveType::RectList) {

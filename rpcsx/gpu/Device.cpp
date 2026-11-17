@@ -20,7 +20,9 @@
 #include "vk.hpp"
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
+#include <set>
 #include <stop_token>
 #include <sys/mman.h>
 #include <thread>
@@ -219,7 +221,12 @@ Device::Device() : vkContext(createVkContext(this)) {
   }
 
   cacheUpdateThread = std::jthread([this](const std::stop_token &stopToken) {
-    auto &sched = graphicsPipes[0].scheduler;
+    // This thread must not share the main GPU thread's scheduler: Scheduler
+    // has no internal locking (single command buffer, after-submit task list),
+    // and concurrent use corrupted those structures. Ordering against the
+    // main thread is still provided by the per-vmId cache lock held by tags.
+    Scheduler sched{graphicsPipes[0].scheduler.getQueue(),
+                    graphicsPipes[0].scheduler.getQueueFamily()};
     std::uint32_t prevIdleValue = 0;
     while (!stopToken.stop_requested()) {
       if (gpuCacheCommandIdle.wait(prevIdleValue) != std::errc{}) {
@@ -616,8 +623,47 @@ void Device::mapProcess(std::uint32_t pid, int vmId) {
   }
 }
 
+bool Device::isVmIdAlive(int vmId) {
+  if (vmId < 0) {
+    return false;
+  }
+
+  for (auto &[pid, process] : processInfo) {
+    if (process.vmId == vmId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void Device::unmapProcess(std::uint32_t pid) {
   auto &process = processInfo[pid];
+
+  // Drop command buffers this process still has queued: once its memory is
+  // reserved below, executing them reads unmapped (or reused) memory.
+  if (process.vmId >= 0) {
+    for (auto &pipe : graphicsPipes) {
+      auto dropRing = [&](Ring &ring) {
+        if (ring.indirectLevel >= 0 && ring.vmId == process.vmId &&
+            ring.rptr != ring.wptr) {
+          std::println(stderr,
+                       "gpu: dropping queued commands of exited process {} "
+                       "(vmId {}, level {})",
+                       pid, process.vmId, ring.indirectLevel);
+          ring.rptr = ring.wptr;
+        }
+      };
+
+      for (auto &ring : pipe.deQueues) {
+        dropRing(ring);
+      }
+      for (auto &ring : pipe.delayedRings) {
+        dropRing(ring);
+      }
+      dropRing(pipe.ceQueue);
+    }
+  }
+
   auto startAddress = static_cast<std::uint64_t>(process.vmId) << 40;
   auto size = static_cast<std::uint64_t>(1) << 40;
 
@@ -891,6 +937,7 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
         .pSignalSemaphoreInfos = signalSemSubmitInfos,
     };
 
+    std::lock_guard queueLock(getQueueSubmitMutex());
     vkQueueSubmit2(vk::context->presentQueue, 1, &submitInfo, VK_NULL_HANDLE);
   }
 
@@ -942,6 +989,16 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
       flip(pid, bufferIndex, arg, vk::context->swapchainImages[imageIndex],
            vk::context->swapchainImageViews[imageIndex]);
 
+  {
+    // Debug aid: show that frames reach the host window at all.
+    static std::uint64_t flipCalls = 0;
+    ++flipCalls;
+    if (flipCalls <= 5 || flipCalls % 300 == 0) {
+      std::println(stderr, "flip #{}: pid {} buffer {} presented {}", flipCalls,
+                   pid, bufferIndex, flipComplete);
+    }
+  }
+
   orbis::g_context->deviceEventEmitter->emit(
       orbis::kEvFiltDisplay,
       [=](orbis::KNote *note) -> std::optional<orbis::intptr_t> {
@@ -967,8 +1024,12 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
       .pImageIndices = &imageIndex,
   };
 
-  auto vkQueuePresentResult =
-      vkQueuePresentKHR(vk::context->presentQueue, &presentInfo);
+  VkResult vkQueuePresentResult;
+  {
+    std::lock_guard queueLock(getQueueSubmitMutex());
+    vkQueuePresentResult =
+        vkQueuePresentKHR(vk::context->presentQueue, &presentInfo);
+  }
 
   if (vkQueuePresentResult == VK_ERROR_OUT_OF_DATE_KHR ||
       vkQueuePresentResult == VK_SUBOPTIMAL_KHR) {
@@ -1041,6 +1102,57 @@ void Device::mapMemory(std::uint32_t pid, std::uint64_t address,
   // std::println(stderr, "map memory of process {}, address {}-{}, prot {:x}",
   //              (int)pid, memory.getPointer(address),
   //              memory.getPointer(address + size), prot);
+}
+
+bool Device::isGpuRangeReadable(int vmId, std::uint64_t address,
+                                std::uint64_t size) {
+  // GCN virtual addresses are 40 bits; RemoteMemory packs vmId above them.
+  constexpr std::uint64_t kAddressLimit = std::uint64_t(1) << 40;
+  if (vmId < 0 || address >= kAddressLimit || size > kAddressLimit ||
+      address + size > kAddressLimit) {
+    return false;
+  }
+
+  for (auto &[pid, process] : processInfo) {
+    if (process.vmId != vmId) {
+      continue;
+    }
+
+    auto end = address + (size == 0 ? 1 : size);
+
+    // Debug aid: RPCSX_DEBUG_GPU_RANGES=1 prints the vm slot backing each
+    // distinct checked address (to compare against host faults).
+    static const bool debugRanges =
+        std::getenv("RPCSX_DEBUG_GPU_RANGES") != nullptr;
+    if (debugRanges) {
+      static std::set<std::pair<int, std::uint64_t>> seen;
+      if (seen.size() < 200 && seen.emplace(vmId, address).second) {
+        auto it = process.vmTable.queryArea(address);
+        if (it == process.vmTable.end()) {
+          std::println(stderr, "gpu range: pid {} vmId {} {:#x}+{:#x}: no slot",
+                       pid, vmId, address, size);
+        } else {
+          std::println(stderr,
+                       "gpu range: pid {} vmId {} {:#x}+{:#x}: slot "
+                       "{:#x}-{:#x} prot {:#x} memType {} offset {:#x} host {}",
+                       pid, vmId, address, size, it.beginAddress(),
+                       it.endAddress(), it->prot, it->memoryType, it->offset,
+                       (void *)RemoteMemory{vmId}.getPointer(address));
+        }
+      }
+    }
+
+    for (auto current = address; current < end;) {
+      auto it = process.vmTable.queryArea(current);
+      if (it == process.vmTable.end() || ((it->prot >> 4) & 1) == 0) {
+        return false;
+      }
+      current = it.endAddress();
+    }
+    return true;
+  }
+
+  return false;
 }
 
 void Device::unmapMemory(std::uint32_t pid, std::uint64_t address,

@@ -10,6 +10,14 @@
 #include <vector>
 #include <vulkan/vulkan_core.h>
 
+// vkQueueSubmit*/vkQueuePresentKHR need external synchronization per VkQueue.
+// Several schedulers (and the flip path) share the device queue across
+// threads, so every queue operation takes this lock.
+inline std::mutex &getQueueSubmitMutex() {
+  static std::mutex mutex;
+  return mutex;
+}
+
 class Scheduler {
   vk::Semaphore mSemaphore = vk::Semaphore::Create();
   VkQueue mQueue;
@@ -87,7 +95,10 @@ public:
 
     wait();
 
-    VK_VERIFY(vkQueueSubmit2(mQueue, 1, &submitInfo, VK_NULL_HANDLE));
+    {
+      std::lock_guard queueLock(getQueueSubmitMutex());
+      VK_VERIFY(vkQueueSubmit2(mQueue, 1, &submitInfo, VK_NULL_HANDLE));
+    }
 
     ++mNextSignal;
 

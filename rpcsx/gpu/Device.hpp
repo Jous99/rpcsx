@@ -137,5 +137,24 @@ struct Device : rx::RcBase, DeviceContext {
   void lockReadWrite(int vmId, std::uint64_t address, std::uint64_t size,
                      bool isLazy);
   void unlockReadWrite(int vmId, std::uint64_t address, std::uint64_t size);
+
+  // True when [address, address + size) is mapped GPU-readable for the
+  // process that owns vmId. Used to reject descriptors/index buffers that
+  // point at garbage instead of faulting the whole GPU process.
+  bool isGpuRangeReadable(int vmId, std::uint64_t address, std::uint64_t size);
+
+  // True while some mapped process owns vmId. Command buffers of a process
+  // that has been unmapped (exited or crashed) must not be executed: its
+  // memory is gone and the vmId may be handed to a new process.
+  bool isVmIdAlive(int vmId);
+};
+
+// Thrown while resolving draw resources that point outside the process's
+// GPU-readable memory; the draw is skipped instead of crashing.
+struct InvalidGpuResource {
+  const char *kind;
+  int vmId;
+  std::uint64_t address;
+  std::uint64_t size;
 };
 } // namespace amdgpu
