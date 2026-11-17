@@ -111,15 +111,17 @@ SysResult kern_sysctl(Thread *thread, ptr<sint> name, uint namelen,
   }
 
   if (namelen == 4) {
-    // Aeolia southbridge thermal alert state. SceShellCore polls it and shows
-    // the "temperature" warning screen when it is non-zero; report no alert.
+    // Aeolia southbridge thermal sensor state. libkernel returns the low byte
+    // of this value per sensor, and SceShellCore starts the thermal alert
+    // ("Turn off the PS4 ... temperature") when any of sensors 0-2 reads 0.
+    // Report a non-zero (normal) state.
     if (name[0] == machdep && name[1] == aeolia && name[2] == alert &&
         name[3] >= thermal0 && name[3] < thermal0 + kAeoliaThermalSensors) {
       if (*oldlenp != 4 || new_ != nullptr || newlen != 0) {
         return ErrorCode::INVAL;
       }
 
-      *(uint32_t *)old = 0;
+      *(uint32_t *)old = 1;
       return {};
     }
   }
