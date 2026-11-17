@@ -974,6 +974,22 @@ int main(int argc, const char *argv[]) {
 
       std::println("mounting firmware '{}'", argv[argIndex + 1]);
 
+      {
+        // /system_tmp is a tmpfs on the console, empty at every boot. Here it
+        // is a host directory, so sockets left by a previous run made
+        // daemons' bind() fail (SceVencProxy: EADDRINUSE -> exit -> system
+        // shutdown). Start each boot with it empty.
+        std::error_code ec;
+        auto systemTmp =
+            std::filesystem::path(argv[argIndex + 1]) / "system_tmp";
+        if (std::filesystem::is_directory(systemTmp, ec)) {
+          for (auto &entry :
+               std::filesystem::directory_iterator(systemTmp, ec)) {
+            std::filesystem::remove_all(entry.path(), ec);
+          }
+        }
+      }
+
       vfs::mount("/", createHostIoDevice(argv[argIndex + 1], "/"));
 
       argIndex += 2;
