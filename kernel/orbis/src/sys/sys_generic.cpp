@@ -4,7 +4,10 @@
 #include "thread/Process.hpp"
 #include "thread/Thread.hpp"
 #include "uio.hpp"
+#include <chrono>
+#include <cstring>
 #include <sstream>
+#include <thread>
 
 orbis::SysResult orbis::sys_read(Thread *thread, sint fd, ptr<void> buf,
                                  size_t nbyte) {
@@ -326,7 +329,42 @@ orbis::SysResult orbis::sys_pselect(Thread *thread, sint nd, ptr<fd_set> in,
                                     ptr<fd_set> ou, ptr<fd_set> ex,
                                     ptr<const timespec> ts,
                                     ptr<const sigset_t> sm) {
-  return ErrorCode::NOSYS;
+  // Minimal pselect, like sys_select above: descriptor readiness is not
+  // tracked yet, so nothing ever becomes ready. Returning NOSYS made daemons
+  // that wait on their sockets (SceVdecProxy) exit, and SceSysCore then shut
+  // the system down for a missing daemon. Now they idle instead.
+  if (nd < 0) {
+    return ErrorCode::INVAL;
+  }
+
+  if (ts == nullptr) {
+    orbis::scoped_unblock_now unblock;
+    std::this_thread::sleep_for(std::chrono::days(1));
+    return ErrorCode::INTR;
+  }
+
+  timespec timeout;
+  ORBIS_RET_ON_ERROR(uread(timeout, ts));
+  if (timeout.sec < 0 || timeout.nsec < 0 || timeout.nsec >= 1'000'000'000) {
+    return ErrorCode::INVAL;
+  }
+
+  {
+    orbis::scoped_unblock_now unblock;
+    std::this_thread::sleep_for(std::chrono::seconds(timeout.sec) +
+                                std::chrono::nanoseconds(timeout.nsec));
+  }
+
+  // Timed out with no ready descriptors: clear the requested sets.
+  auto bytes = static_cast<std::size_t>((nd + 63) / 64) * 8;
+  for (auto set : {in, ou, ex}) {
+    if (set != nullptr) {
+      std::memset(set, 0, bytes);
+    }
+  }
+
+  thread->retval[0] = 0;
+  return {};
 }
 orbis::SysResult orbis::sys_select(Thread *thread, sint nd,
                                    ptr<struct fd_set_t> in,
