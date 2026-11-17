@@ -588,11 +588,11 @@ static orbis::ErrorCode dce_ioctl(orbis::File *file, std::uint64_t request,
     return {};
   }
 
-  ORBIS_LOG_FATAL("Unhandled dce ioctl", request);
   // 0xc0188213 - color conversion
-
-  std::fflush(stdout);
-  __builtin_trap();
+  // Unknown requests used to __builtin_trap(), killing the caller. For system
+  // daemons (e.g. SceVencProxy, request 0xc020820e) dying makes SceSysCore
+  // shut the system down, so report success and leave the buffer untouched.
+  ORBIS_LOG_FATAL("Unhandled dce ioctl", request);
   return {};
 }
 

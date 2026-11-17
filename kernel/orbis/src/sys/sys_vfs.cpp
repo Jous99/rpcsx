@@ -54,7 +54,11 @@ orbis::SysResult orbis::sys_fstatfs(Thread *thread, sint fd,
 }
 orbis::SysResult orbis::sys_getfsstat(Thread *thread, ptr<struct statfs> buf,
                                       slong bufsize, sint flags) {
-  return ErrorCode::NOSYS;
+  // Report no mounted filesystems instead of ENOSYS. fs_cleaner called this,
+  // got ENOSYS and exited; SceSysCore then reported the daemon as missing and
+  // shut the system down.
+  thread->retval[0] = 0;
+  return {};
 }
 orbis::SysResult orbis::sys_fchdir(Thread *thread, sint fd) {
   return ErrorCode::NOSYS;
