@@ -66,8 +66,8 @@ void reportRingStall(const Ring &ring, int cp, std::uint32_t op) {
       std::println(stderr,
                    "  WAIT_REG_MEM register {:#x} function {} ref {:#x} mask "
                    "{:#x}",
-                   addressLo & ((1 << 16) - 1), function, ring.rptr[4],
-                   ring.rptr[5]);
+                   addressLo & ((1 << 16) - 1), function,
+                   std::uint32_t(ring.rptr[4]), std::uint32_t(ring.rptr[5]));
     } else {
       auto address =
           (addressLo & ~3) | (static_cast<std::uint64_t>(addressHi) << 32);
@@ -76,7 +76,8 @@ void reportRingStall(const Ring &ring, int cp, std::uint32_t op) {
       std::println(stderr,
                    "  WAIT_REG_MEM memory {:#x} function {} ref {:#x} mask "
                    "{:#x} current {:#x}",
-                   address, function, ring.rptr[4], ring.rptr[5], value);
+                   address, function, std::uint32_t(ring.rptr[4]),
+                   std::uint32_t(ring.rptr[5]), value);
     }
   }
 }
@@ -913,7 +914,8 @@ void GraphicsPipe::processRing(Ring &ring) {
                        "pm4 vm {} level {}: {} intSel {} dataSel {} data {:#x}",
                        ring.vmId, ring.indirectLevel, str,
                        rx::getBits(ring.rptr[3], 25, 24),
-                       rx::getBits(ring.rptr[3], 31, 29), ring.rptr[4]);
+                       rx::getBits(ring.rptr[3], 31, 29),
+                       std::uint32_t(ring.rptr[4]));
         } else {
           std::println(stderr, "pm4 vm {} level {}: {} ({:#x})", ring.vmId,
                        ring.indirectLevel, str ? str : "?", op);
