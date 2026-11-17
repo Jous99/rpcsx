@@ -14,6 +14,7 @@
 #include "vm.hpp"
 #include <cstdio>
 #include <mutex>
+#include <set>
 #include <sys/mman.h>
 
 struct ComputeQueue {
@@ -52,6 +53,17 @@ static orbis::ErrorCode gc_ioctl(orbis::File *file, std::uint64_t request,
   auto gcFile = static_cast<GcFile *>(file);
   auto device = file->device.rawStaticCast<GcDevice>();
   // std::lock_guard lock(device->mtx);
+
+  {
+    // Debug aid: log the first use of each request code in this process, so
+    // silently handled submission paths still show up in the guest log.
+    static std::mutex seenMtx;
+    static std::set<std::uint64_t> seenRequests;
+    std::lock_guard lock(seenMtx);
+    if (seenRequests.insert(request).second) {
+      ORBIS_LOG_NOTICE("gc ioctl first use", request, thread->tproc->pid);
+    }
+  }
 
   switch (request) {
   case 0xc008811b: // get submit done flag ptr?
