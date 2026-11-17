@@ -84,6 +84,16 @@ void Thread::sendSignal(int signo) {
     }
   }
 
+  // A thread created a moment ago may not have published its host handle
+  // yet; give it a short time instead of signalling a null pthread_t.
+  for (int i = 0; i < 100 && getNativeHandle() == std::thread::native_handle_type{};
+       ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (getNativeHandle() == std::thread::native_handle_type{}) {
+    return;
+  }
+
   // TODO: suspend uses another delivery confirmation
   if (signo != -1) {
     interruptedMtx.store(1, std::memory_order::release);

@@ -568,6 +568,7 @@ SysResult thr_new(orbis::Thread *thread, orbis::ptr<thr_param> param,
   }
   childThread->handle =
       std::thread{[=, childThread = rx::Ref<Thread>(childThread)] {
+        childThread->nativeHandle = pthread_self();
         static_cast<void>(
             uwrite(_param.child_tid, slong(childThread->tid))); // TODO: verify
         auto context = new ucontext_t{};
@@ -599,7 +600,9 @@ SysResult thr_new(orbis::Thread *thread, orbis::ptr<thr_param> param,
   if (name.size() > 15) {
     name.resize(15);
   }
-  if (pthread_setname_np(childThread->getNativeHandle(), name.c_str())) {
+  // The creating thread owns `handle` here, so its native handle is valid even
+  // if the child has not published nativeHandle yet.
+  if (pthread_setname_np(childThread->handle.native_handle(), name.c_str())) {
     perror("pthread_setname_np");
   }
 

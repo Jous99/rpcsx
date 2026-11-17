@@ -58,18 +58,19 @@ struct Thread final {
   unsigned unblocked = 0;
   ThreadState state = ThreadState::INACTIVE;
   std::thread handle;
-  std::thread::native_handle_type nativeHandle;
+  // Set by the host thread itself once it runs (pthread_self()); 0 until then.
+  std::thread::native_handle_type nativeHandle{};
 
   // Used to wake up thread in sleep queue
   rx::shared_cv sync_cv;
   uint64_t evfResultPattern;
   uint64_t evfIsCancelled;
 
+  // Returns 0 while the host thread has not started yet. `handle` is not read
+  // here: it is move-assigned by the creating thread while other threads may
+  // already target the new thread (rtprio, cpuset, signals), and reading it
+  // then returned garbage that crashed pthread_setschedparam.
   [[nodiscard]] std::thread::native_handle_type getNativeHandle() {
-    if (handle.joinable()) {
-      return handle.native_handle();
-    }
-
     return nativeHandle;
   }
 

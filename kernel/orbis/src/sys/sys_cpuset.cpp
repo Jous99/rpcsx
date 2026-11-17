@@ -146,6 +146,10 @@ orbis::SysResult orbis::sys_cpuset_setaffinity(Thread *thread, cpulevel_t level,
 
       ORBIS_RET_ON_ERROR(uread(whichThread->affinity, mask));
       auto threadHandle = whichThread->getNativeHandle();
+      if (threadHandle == std::thread::native_handle_type{}) {
+        // Host thread not started yet; the guest affinity is recorded.
+        return {};
+      }
       auto hostCpuSet = toHostCpuSet(whichThread->affinity);
       ORBIS_LOG_ERROR(__FUNCTION__, threadHandle, thread->tid, id);
       if (pthread_setaffinity_np(threadHandle, sizeof(hostCpuSet),
