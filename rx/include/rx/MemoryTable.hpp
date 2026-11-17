@@ -535,7 +535,9 @@ public:
         ++it;
       }
     } else {
-      if (!it->second.isOpen()) {
+      // A Close/CloseOpen node after address means address lies inside the
+      // area opened by the previous node; never step before begin().
+      if (!it->second.isOpen() && it != mAreas.begin()) {
         --it;
       }
     }
@@ -543,31 +545,31 @@ public:
     return it;
   }
 
+  // Returns the area whose [begin, end) contains address, or end().
+  // The returned node always opens an area (Open or CloseOpen), so get() is
+  // valid. The previous version could step before begin() and, for some node
+  // layouts, return a Close node whose payload is not constructed; in release
+  // builds (asserts off) callers then read garbage, e.g. a corrupt
+  // std::shared_ptr in the GPU cache tables.
   iterator queryArea(std::uint64_t address) {
-    auto it = mAreas.lower_bound(address);
+    auto it = mAreas.upper_bound(address); // first node > address
 
-    if (it == mAreas.end()) {
-      return it;
+    if (it == mAreas.begin()) {
+      return mAreas.end();
     }
 
-    std::uint64_t endAddress = 0;
+    --it; // last node <= address
 
-    if (it->first == address) {
-      if (it->second.isClose()) {
-        return mAreas.end();
-      }
-
-      endAddress = std::next(it)->first;
-    } else {
-      if (it->second.isOpen()) {
-        return mAreas.end();
-      }
-
-      endAddress = it->first;
-      --it;
+    if (it->second.isClose()) {
+      return mAreas.end(); // address is in a gap
     }
 
-    return endAddress < address ? mAreas.end() : it;
+    auto next = std::next(it);
+    if (next == mAreas.end() || address >= next->first) {
+      return mAreas.end();
+    }
+
+    return it;
   }
 
   iterator map(std::uint64_t beginAddress, std::uint64_t endAddress,
@@ -582,8 +584,13 @@ public:
     bool endCollision = false;
     bool lastRemovedIsOpen = false;
     PayloadT lastRemovedOpenPayload;
+    // Reuse an existing area only if [beginAddress, endAddress) really is one.
+    // Two adjacent existing nodes can also delimit a gap (beginIt closes the
+    // previous area, endIt opens the next); returning that Close node handed
+    // callers a destroyed payload (a dangling std::shared_ptr in the GPU
+    // cache), which crashed getImage/getBuffer.
     if (noOverride && !beginInserted && !endInserted &&
-        std::next(beginIt) == endIt) {
+        std::next(beginIt) == endIt && !beginIt->second.isClose()) {
       return beginIt;
     }
 
