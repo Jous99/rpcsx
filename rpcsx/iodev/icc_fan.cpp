@@ -14,8 +14,8 @@
 // showed the "temperature" warning and started the shutdown sequence, which
 // left the screen black. Report a healthy fan for every read request.
 //
-// The exact request codes are not known yet, so requests are decoded from the
-// FreeBSD ioctl encoding (direction + length) and logged on first use.
+// Known request: 0xc0148f02 (get current fan duty, see below). Other requests
+// are decoded from the FreeBSD ioctl encoding and logged on first use.
 
 namespace {
 constexpr std::uint8_t kFanDutyPercent = 50;
@@ -29,6 +29,8 @@ struct IccFanDevice : orbis::IoDevice {
 orbis::ErrorCode icc_fan_ioctl(orbis::File *file, std::uint64_t request,
                                void *argp, orbis::Thread *thread) {
   constexpr std::uint64_t kIocOut = 0x40000000;
+  constexpr std::uint64_t kIocIn = 0x80000000;
+  constexpr std::uint64_t kGetFanDutyRequest = 0xc0148f02;
   auto length = static_cast<std::size_t>((request >> 16) & 0x1fff);
 
   {
@@ -40,14 +42,19 @@ orbis::ErrorCode icc_fan_ioctl(orbis::File *file, std::uint64_t request,
     }
   }
 
-  if ((request & kIocOut) != 0 && argp != nullptr && length != 0) {
+  if (request == kGetFanDutyRequest && argp != nullptr) {
+    // libkernel's sceKernelGetCurrentFanDuty passes a 20-byte in/out buffer
+    // and reads the duty as a u16 at offset 2. Keep the input bytes; a duty
+    // of 0 there means a stopped fan and triggers the thermal alert.
+    std::uint16_t duty = kFanDutyPercent;
+    std::memcpy(static_cast<std::byte *>(argp) + 2, &duty, sizeof(duty));
+    return {};
+  }
+
+  if ((request & kIocOut) != 0 && (request & kIocIn) == 0 && argp != nullptr &&
+      length != 0) {
+    // Unknown read-only request: report success with zeroed output.
     std::memset(argp, 0, length);
-    if (length >= sizeof(std::uint32_t)) {
-      std::uint32_t duty = kFanDutyPercent;
-      std::memcpy(argp, &duty, sizeof(duty));
-    } else {
-      *static_cast<std::uint8_t *>(argp) = kFanDutyPercent;
-    }
   }
 
   return {};
