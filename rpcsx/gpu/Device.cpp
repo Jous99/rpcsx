@@ -994,6 +994,43 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
     });
   };
 
+  // Several system processes flip to the same host window (e.g.
+  // SceSysAvControl keeps presenting black frames while GnmCompositor shows
+  // the UI), which made the window flicker between them. The highest pid that
+  // flipped recently owns the display; other processes' flips are completed
+  // (counters + flip event) without being presented.
+  {
+    static std::uint32_t displayOwner = 0;
+    static std::chrono::steady_clock::time_point ownerLastFlip;
+    constexpr auto kOwnerTimeout = std::chrono::milliseconds(500);
+
+    auto now = std::chrono::steady_clock::now();
+    bool ownerActive = displayOwner != 0 && displayOwner != pid &&
+                       now - ownerLastFlip < kOwnerTimeout;
+
+    if (!ownerActive || pid >= displayOwner) {
+      displayOwner = pid;
+      ownerLastFlip = now;
+    } else {
+      auto &process = processInfo[pid];
+      if (process.vmId >= 0) {
+        flipBuffer[process.vmId] = bufferIndex;
+        flipArg[process.vmId] = arg;
+        flipCount[process.vmId] = flipCount[process.vmId] + 1;
+      }
+
+      orbis::g_context->deviceEventEmitter->emit(
+          orbis::kEvFiltDisplay,
+          [=](orbis::KNote *note) -> std::optional<orbis::intptr_t> {
+            if (DisplayEvent(note->event.ident >> 48) == DisplayEvent::Flip) {
+              return arg;
+            }
+            return {};
+          });
+      return;
+    }
+  }
+
   if (!isImageAcquired) {
     while (true) {
       auto acquireNextImageResult = vkAcquireNextImageKHR(
