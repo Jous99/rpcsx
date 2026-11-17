@@ -67,6 +67,7 @@ if(LINUX AND WITH_PS4)
     iodev/sshot.cpp
     iodev/lvdctl.cpp
     iodev/icc_power.cpp
+    iodev/icc_fan.cpp
     iodev/cayman_reg.cpp
 
     main.cpp

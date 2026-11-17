@@ -463,6 +463,7 @@ static void guestInitDev() {
   vfs::addDevice("lvdctl", createLvdCtlCharacterDevice());
   vfs::addDevice("lvd0", createHddCharacterDevice(0x100000000));
   vfs::addDevice("icc_power", createIccPowerCharacterDevice());
+  vfs::addDevice("icc_fan", createIccFanCharacterDevice());
   vfs::addDevice("cayman/reg", createCaymanRegCharacterDevice());
   vfs::addDevice("hctrl", createHidCharacterDevice());
 

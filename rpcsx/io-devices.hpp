@@ -52,6 +52,7 @@ orbis::IoDevice *createSrtcCharacterDevice();
 orbis::IoDevice *createScreenShotCharacterDevice();
 orbis::IoDevice *createLvdCtlCharacterDevice();
 orbis::IoDevice *createIccPowerCharacterDevice();
+orbis::IoDevice *createIccFanCharacterDevice();
 orbis::IoDevice *createCaymanRegCharacterDevice();
 orbis::IoDevice *createA53IoCharacterDevice();
 orbis::IoDevice *createNsidCtlCharacterDevice();
