@@ -61,7 +61,16 @@ SysResult kern_sysctl(Thread *thread, ptr<sint> name, uint namelen,
     idps,
     openpsid_for_sys,
     sceKernelIsCavern,
+    aeolia,
   };
+
+  enum sysctl_machdep_aeolia {
+    alert = 1000,
+  };
+  enum sysctl_machdep_aeolia_alert {
+    thermal0 = 1000, // thermal0 .. thermal0 + kAeoliaThermalSensors - 1
+  };
+  constexpr unsigned kAeoliaThermalSensors = 8;
 
   enum sysctl_machdep_liverpool {
     telemetry = 1000,
@@ -98,6 +107,20 @@ SysResult kern_sysctl(Thread *thread, ptr<sint> name, uint namelen,
       }
 
       return ErrorCode::OPNOTSUPP;
+    }
+  }
+
+  if (namelen == 4) {
+    // Aeolia southbridge thermal alert state. SceShellCore polls it and shows
+    // the "temperature" warning screen when it is non-zero; report no alert.
+    if (name[0] == machdep && name[1] == aeolia && name[2] == alert &&
+        name[3] >= thermal0 && name[3] < thermal0 + kAeoliaThermalSensors) {
+      if (*oldlenp != 4 || new_ != nullptr || newlen != 0) {
+        return ErrorCode::INVAL;
+      }
+
+      *(uint32_t *)old = 0;
+      return {};
     }
   }
 
@@ -672,6 +695,21 @@ SysResult kern_sysctl(Thread *thread, ptr<sint> name, uint namelen,
 
           dest[count++] = machdep;
           dest[count++] = openpsid_for_sys;
+        } else if (std::string_view(searchName).starts_with(
+                       "machdep.aeolia.alert.thermal") &&
+                   searchName.size() ==
+                       sizeof("machdep.aeolia.alert.thermal0") - 1 &&
+                   searchName.back() >= '0' &&
+                   searchName.back() < '0' + kAeoliaThermalSensors) {
+          if (*oldlenp < 4 * sizeof(uint32_t)) {
+            std::fprintf(stderr, "   %s error\n", searchName.data());
+            return ErrorCode::INVAL;
+          }
+
+          dest[count++] = machdep;
+          dest[count++] = aeolia;
+          dest[count++] = alert;
+          dest[count++] = thermal0 + (searchName.back() - '0');
         } else if (searchName == "machdep.sceKernelIsCavern") {
           if (*oldlenp < 2 * sizeof(uint32_t)) {
             std::fprintf(stderr, "   %s error\n", searchName.data());
