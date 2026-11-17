@@ -623,6 +623,23 @@ void Device::mapProcess(std::uint32_t pid, int vmId) {
   }
 }
 
+void Device::registerBuffer(std::uint32_t pid, const Buffer &buffer) {
+  if (buffer.attrId >= 10 || buffer.index >= 10) {
+    rx::die("out of buffers {}, {}", buffer.attrId, buffer.index);
+  }
+
+  processInfo[pid].buffers[buffer.index] = buffer;
+}
+
+void Device::registerBufferAttribute(std::uint32_t pid,
+                                     const BufferAttribute &attr) {
+  if (attr.attrId >= 10) {
+    rx::die("out of buffer attributes {}", attr.attrId);
+  }
+
+  processInfo[pid].bufferAttributes[attr.attrId] = attr;
+}
+
 bool Device::isVmIdAlive(int vmId) {
   if (vmId < 0) {
     return false;

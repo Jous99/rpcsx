@@ -146,26 +146,35 @@ void DeviceCtl::submitProtectMemory(std::uint32_t pid, std::uint64_t address,
                                          size & 0xffff'ffff, size >> 32, prot));
 }
 
+// processInfo lives in memory shared with the GPU process and is a std::map:
+// mutating it from a guest process while the GPU thread walks or inserts into
+// it corrupted the map. Registration therefore goes through the command ring
+// like every other process-state change.
 void DeviceCtl::registerBuffer(std::uint32_t pid, Buffer buffer) {
-  // FIXME: submit command
-  auto &process = mDevice->processInfo[pid];
-
   if (buffer.attrId >= 10 || buffer.index >= 10) {
     rx::die("out of buffers {}, {}", buffer.attrId, buffer.index);
   }
 
-  process.buffers[buffer.index] = buffer;
+  mDevice->submitCommand(
+      mDevice->commandPipe.ring,
+      createPm4Packet(IT_REGISTER_BUFFER, pid, buffer.index, buffer.attrId,
+                      buffer.canary & 0xffff'ffff, buffer.canary >> 32,
+                      buffer.address & 0xffff'ffff, buffer.address >> 32,
+                      buffer.address2 & 0xffff'ffff, buffer.address2 >> 32));
 }
 
 void DeviceCtl::registerBufferAttribute(std::uint32_t pid,
                                         BufferAttribute attr) {
-  // FIXME: submit command
-  auto &process = mDevice->processInfo[pid];
   if (attr.attrId >= 10) {
     rx::die("out of buffer attributes {}", attr.attrId);
   }
 
-  process.bufferAttributes[attr.attrId] = attr;
+  mDevice->submitCommand(
+      mDevice->commandPipe.ring,
+      createPm4Packet(IT_REGISTER_BUFFER_ATTRIBUTE, pid, attr.attrId,
+                      attr.submit, attr.canary & 0xffff'ffff, attr.canary >> 32,
+                      attr.pixelFormat, attr.tilingMode, attr.pitch, attr.width,
+                      attr.height));
 }
 
 void DeviceCtl::mapComputeQueue(int vmId, std::uint32_t meId,

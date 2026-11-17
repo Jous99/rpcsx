@@ -2292,6 +2292,9 @@ CommandPipe::CommandPipe() {
   commandHandlers[IT_PROTECT_MEMORY] = &CommandPipe::protectMemory;
   commandHandlers[IT_UNMAP_PROCESS] = &CommandPipe::unmapProcess;
   commandHandlers[IT_FLIP] = &CommandPipe::flip;
+  commandHandlers[IT_REGISTER_BUFFER] = &CommandPipe::registerBuffer;
+  commandHandlers[IT_REGISTER_BUFFER_ATTRIBUTE] =
+      &CommandPipe::registerBufferAttribute;
 }
 
 void CommandPipe::processAllRings() { processRing(ring); }
@@ -2395,6 +2398,37 @@ void CommandPipe::flip(Ring &ring) {
   auto data = dataLo | (static_cast<std::uint64_t>(dataHi) << 32);
 
   device->flip(pid, buffer, data);
+}
+
+static std::uint64_t joinU64(std::uint32_t lo, std::uint32_t hi) {
+  return lo | (static_cast<std::uint64_t>(hi) << 32);
+}
+
+void CommandPipe::registerBuffer(Ring &ring) {
+  auto pid = ring.rptr[1];
+  Buffer buffer{
+      .canary = joinU64(ring.rptr[4], ring.rptr[5]),
+      .index = ring.rptr[2],
+      .attrId = ring.rptr[3],
+      .address = joinU64(ring.rptr[6], ring.rptr[7]),
+      .address2 = joinU64(ring.rptr[8], ring.rptr[9]),
+  };
+  device->registerBuffer(pid, buffer);
+}
+
+void CommandPipe::registerBufferAttribute(Ring &ring) {
+  auto pid = ring.rptr[1];
+  BufferAttribute attr{
+      .attrId = static_cast<std::uint8_t>(ring.rptr[2]),
+      .submit = static_cast<std::uint8_t>(ring.rptr[3]),
+      .canary = joinU64(ring.rptr[4], ring.rptr[5]),
+      .pixelFormat = ring.rptr[6],
+      .tilingMode = ring.rptr[7],
+      .pitch = ring.rptr[8],
+      .width = ring.rptr[9],
+      .height = ring.rptr[10],
+  };
+  device->registerBufferAttribute(pid, attr);
 }
 
 void CommandPipe::unknownPacket(Ring &ring) {

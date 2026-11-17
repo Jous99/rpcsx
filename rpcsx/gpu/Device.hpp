@@ -25,6 +25,8 @@ enum : std::uint8_t {
   IT_UNMAP_MEMORY,
   IT_PROTECT_MEMORY,
   IT_UNMAP_PROCESS,
+  IT_REGISTER_BUFFER,
+  IT_REGISTER_BUFFER_ATTRIBUTE,
 };
 
 template <typename... T>
@@ -133,6 +135,10 @@ struct Device : rx::RcBase, DeviceContext {
                  int memoryType, int dmemIndex, int prot, std::int64_t offset);
   void unmapMemory(std::uint32_t pid, std::uint64_t address,
                    std::uint64_t size);
+  // Applied on the GPU thread (via the command ring): processInfo is only
+  // ever touched there, never directly from guest processes.
+  void registerBuffer(std::uint32_t pid, const Buffer &buffer);
+  void registerBufferAttribute(std::uint32_t pid, const BufferAttribute &attr);
   void watchWrites(int vmId, std::uint64_t address, std::uint64_t size);
   void lockReadWrite(int vmId, std::uint64_t address, std::uint64_t size,
                      bool isLazy);

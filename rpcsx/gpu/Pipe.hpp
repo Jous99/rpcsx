@@ -204,6 +204,8 @@ struct CommandPipe {
   void protectMemory(Ring &ring);
   void unmapProcess(Ring &ring);
   void flip(Ring &ring);
+  void registerBuffer(Ring &ring);
+  void registerBufferAttribute(Ring &ring);
 
   void unknownPacket(Ring &ring);
 };
