@@ -958,9 +958,9 @@ void GraphicsPipe::processRing(Ring &ring) {
       Ptr wptr = ring.wptr;
       Ptr begin = std::max<Ptr>(rptr - 24, base);
       Ptr end = std::min<Ptr>(rptr + 8, wptr);
+      auto regName = gnm::mmio::registerName(rx::getBits(header, 15, 0));
       std::println(stderr, "pm4 dump around rptr (register {:#x} = {}):",
-                   rx::getBits(header, 15, 0),
-                   gnm::mmio::registerName(rx::getBits(header, 15, 0)));
+                   rx::getBits(header, 15, 0), regName ? regName : "?");
       for (auto it = begin; it < end; ++it) {
         std::uint32_t dw = *it;
         auto t = rx::getBits(dw, 31, 30);
