@@ -52,7 +52,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 |---|---|
 | Boot chain (mini-syscore → SysCore → ShellCore → ShellUI) | ✅ Boots |
 | System services (Remote Play, cloud, music, WebRTC, …) | ✅ Start |
-| GPU (real Vulkan GPU) | ✅ Stable; system UI ~10–40 fps on an RTX 4070 with Resizable BAR |
+| GPU (real Vulkan GPU) | ✅ Stable; system UI up to ~60 fps on an RTX 4070 with Resizable BAR |
 | GPU (llvmpipe / WSL2) | ⚠️ Works, CPU-rendered and slow |
 | System UI rendering (boot logo, dialogs, controller screen) | ✅ Renders |
 | Audio | ✅ Through ALSA (PulseAudio/PipeWire) |
@@ -194,6 +194,7 @@ touchpad click.
 | `RPCSX_LOG_LEVEL` | Kernel log level: `fatal`, `error`, `todo`, `success`, `warning`, `notice` (default) or `trace`. Lower levels run noticeably smoother; `trace` also prints symbolized backtraces. |
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
 | `RPCSX_GPU_REBAR` | `0` keeps GPU-visible guest buffers in system RAM even when Resizable BAR exposes CPU-mappable VRAM (default: use VRAM when available). |
+| `RPCSX_GPU_ASYNC_DRAWS` | `0` waits for the GPU after every draw and dispatch instead of recycling their pooled resources once the GPU is done. |
 | `RPCSX_GPU_SYNC_AT_EOP` | `0` waits for the GPU after every image write-back instead of only at `EVENT_WRITE_EOP`/`RELEASE_MEM`. |
 | `RPCSX_GPU_DELAYED_FLUSH` | `1` writes image buffers back to guest memory lazily. Off by default: other processes' GPU caches miss the pending write-back and render stale data. |
 | `RPCSX_MBUS_PAD` | Controller-connected event sent on `/dev/mbus` at boot, as `system:subsystem[:deviceId]` (default `0:0:1000`), or `off` to send none. |
@@ -251,6 +252,10 @@ Compared to upstream RPCSX:
 - Flips draw into offscreen present slots and copy to the swapchain in a
   separate submission, so waiting for the window system no longer stalls the
   GPU timeline of every process.
+- Draws and dispatches no longer wait for the GPU one by one: their pooled
+  descriptor sets, memory tables and tag storage return to the pools once the
+  GPU is done (at the next EOP, or every 16 releases). The CPU only waits
+  before it overwrites or reads back a GPU-visible guest buffer.
 - GPU-visible guest buffers use CPU-mappable VRAM when Resizable BAR is
   available instead of system RAM, which cut GPU time per draw from ~21 ms
   (PCIe stalls) to ~2 ms.
@@ -288,8 +293,8 @@ Compared to upstream RPCSX:
   dies, SceSysCore shuts the system down.
 - **Intermittent SIGBUS** in ShellCore/ShellUI (inside RPCSX's memory mapping
   path) — not caused by `/dev/shm` exhaustion.
-- **Per-draw GPU waits**: every draw and dispatch still submits and waits for
-  the GPU before the next one.
+- `Scheduler::submit()` still waits for the previous submission before
+  queueing the next one.
 - Intermittent GPU abort `unexpected pm4 packet type 0` and ShellUI
   `thread exits with resources held` (seen rarely, not tied to the changes
   above in A/B runs).

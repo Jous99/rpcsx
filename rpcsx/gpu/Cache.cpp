@@ -821,6 +821,13 @@ struct CachedHostVisibleBuffer : CachedBuffer {
       return false;
     }
 
+    // The CPU copies what the GPU wrote; with async draws the write may still
+    // be in flight.
+    if (Cache::asyncDraws()) {
+      tag->getScheduler().submit();
+      tag->getScheduler().wait();
+    }
+
     auto address =
         RemoteMemory{tag->getVmId()}.getPointer(addressRange.beginAddress());
     return flush(address, addressRange);
@@ -1620,6 +1627,11 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
       mParent->trackUpdate(
           EntryType::HostVisibleBuffer, addressRange, it.get(), getReadId(),
           (access & Access::Write) == Access::None && cached->expensive());
+      // The CPU overwrites the buffer; with async draws an earlier draw may
+      // still be reading it.
+      if (Cache::asyncDraws()) {
+        getScheduler().wait();
+      }
       amdgpu::RemoteMemory memory{mParent->mVmId};
       cached->update(addressRange,
                      memory.getPointer(addressRange.beginAddress()));
@@ -2217,8 +2229,15 @@ int Cache::Tag::compareMemory(const void *source, rx::AddressRange range) {
 
 void Cache::GraphicsTag::release() {
   if (mAcquiredGraphicsDescriptorSet + 1 != 0) {
-    getCache()->mGraphicsDescriptorSetPool.release(
-        mAcquiredGraphicsDescriptorSet);
+    auto cache = getCache();
+    auto index = mAcquiredGraphicsDescriptorSet;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mGraphicsDescriptorSetPool.release(index);
+      });
+    } else {
+      cache->mGraphicsDescriptorSetPool.release(index);
+    }
     mAcquiredGraphicsDescriptorSet = -1;
   }
 
@@ -2227,8 +2246,15 @@ void Cache::GraphicsTag::release() {
 
 void Cache::ComputeTag::release() {
   if (mAcquiredComputeDescriptorSet + 1 != 0) {
-    getCache()->mComputeDescriptorSetPool.release(
-        mAcquiredComputeDescriptorSet);
+    auto cache = getCache();
+    auto index = mAcquiredComputeDescriptorSet;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mComputeDescriptorSetPool.release(index);
+      });
+    } else {
+      cache->mComputeDescriptorSetPool.release(index);
+    }
     mAcquiredComputeDescriptorSet = -1;
   }
 
@@ -2243,12 +2269,28 @@ void Cache::Tag::release() {
   unlock();
 
   if (mAcquiredMemoryTable + 1 != 0) {
-    getCache()->mMemoryTablePool.release(mAcquiredMemoryTable);
+    auto cache = getCache();
+    auto index = mAcquiredMemoryTable;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mMemoryTablePool.release(index);
+      });
+    } else {
+      cache->mMemoryTablePool.release(index);
+    }
     mAcquiredMemoryTable = -1;
   }
 
   if (mAcquiredImageMemoryTable + 1 != 0) {
-    getCache()->mMemoryTablePool.release(mAcquiredImageMemoryTable);
+    auto cache = getCache();
+    auto index = mAcquiredImageMemoryTable;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mMemoryTablePool.release(index);
+      });
+    } else {
+      cache->mMemoryTablePool.release(index);
+    }
     mAcquiredImageMemoryTable = -1;
   }
 
@@ -2299,10 +2341,19 @@ void Cache::Tag::release() {
     tmpResources.push_back(std::move(resource));
   }
 
-  mStorage->clear();
+  auto storage = mStorage;
   auto storageIndex = mStorage - mParent->mTagStorages;
   mStorage = nullptr;
-  mParent->mTagStoragePool.release(storageIndex);
+  if (Cache::asyncDraws()) {
+    auto cache = mParent;
+    cache->deferUntilGpuDone(*mScheduler, [cache, storage, storageIndex] {
+      storage->clear();
+      cache->mTagStoragePool.release(storageIndex);
+    });
+  } else {
+    storage->clear();
+    mParent->mTagStoragePool.release(storageIndex);
+  }
 }
 
 Cache::Shader
@@ -2922,13 +2973,47 @@ void Cache::deferFlushWait(Scheduler &scheduler,
 void Cache::waitDeferredFlushes() {
   std::vector<Scheduler *> schedulers;
   std::vector<std::shared_ptr<Entry>> resources;
+  std::vector<std::function<void()>> releases;
   {
     std::lock_guard lock(mDeferredFlushMtx);
     schedulers.swap(mDeferredFlushSchedulers);
     resources.swap(mDeferredFlushResources);
+    releases.swap(mDeferredReleases);
   }
   for (auto scheduler : schedulers) {
     scheduler->wait();
+  }
+  for (auto &release : releases) {
+    release();
+  }
+}
+
+bool Cache::asyncDraws() {
+  // On by default; RPCSX_GPU_ASYNC_DRAWS=0 waits for the GPU after each draw.
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_ASYNC_DRAWS");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
+void Cache::deferUntilGpuDone(Scheduler &scheduler, std::function<void()> fn) {
+  // Few enough that the pools (64 memory tables, 128 descriptor sets and tag
+  // storages) never run out while releases are pending.
+  constexpr std::size_t kMaxPendingReleases = 16;
+  bool drain;
+  {
+    std::lock_guard lock(mDeferredFlushMtx);
+    if (std::find(mDeferredFlushSchedulers.begin(),
+                  mDeferredFlushSchedulers.end(),
+                  &scheduler) == mDeferredFlushSchedulers.end()) {
+      mDeferredFlushSchedulers.push_back(&scheduler);
+    }
+    mDeferredReleases.push_back(std::move(fn));
+    drain = mDeferredReleases.size() >= kMaxPendingReleases;
+  }
+  if (drain) {
+    waitDeferredFlushes();
   }
 }
 

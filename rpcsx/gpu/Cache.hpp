@@ -8,6 +8,7 @@
 #include "shader/Evaluator.hpp"
 #include "shader/GcnConverter.hpp"
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <rx/ConcurrentBitPool.hpp>
@@ -580,6 +581,14 @@ public:
   void deferFlushWait(Scheduler &scheduler,
                       std::vector<std::shared_ptr<Entry>> resources);
   void waitDeferredFlushes();
+
+  // Runs `fn` once the GPU has finished the work submitted so far on
+  // `scheduler` (at the next EOP / RELEASE_MEM, or as soon as enough releases
+  // are pending so the fixed resource pools can't run dry). Used to recycle
+  // per-draw descriptor sets, memory tables and tag storage without waiting
+  // for the GPU after every draw.
+  void deferUntilGpuDone(Scheduler &scheduler, std::function<void()> fn);
+  static bool asyncDraws();
   static bool syncFlushesAtEop();
 
   [[nodiscard]] bool isInSync(rx::AddressRange range, TagId expTagId) {
@@ -631,6 +640,7 @@ private:
   std::mutex mDeferredFlushMtx;
   std::vector<Scheduler *> mDeferredFlushSchedulers;
   std::vector<std::shared_ptr<Entry>> mDeferredFlushResources;
+  std::vector<std::function<void()>> mDeferredReleases;
 
   rx::MemoryTableWithPayload<std::shared_ptr<Entry>>
       mTables[static_cast<std::size_t>(EntryType::Count)];
