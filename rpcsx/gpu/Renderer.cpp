@@ -630,7 +630,9 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
 
   vkCmdEndRendering(commandBuffer);
   pipe.scheduler.submit();
-  pipe.scheduler.wait();
+  if (!Cache::asyncDraws()) {
+    pipe.scheduler.wait();
+  }
 }
 
 void amdgpu::dispatch(Cache &cache, Scheduler &sched,
@@ -648,6 +650,12 @@ void amdgpu::dispatch(Cache &cache, Scheduler &sched,
                           pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
   vk::CmdBindShadersEXT(commandBuffer, 1, stages, &shader.handle);
   vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+  if (Cache::asyncDraws()) {
+    // The tag's pooled resources are recycled once the GPU is done (see
+    // Cache::deferUntilGpuDone); no need to stall here.
+    sched.submit();
+    return;
+  }
   sched.afterSubmit([tag = std::move(tag)] {});
   sched.submit();
   sched.wait();
