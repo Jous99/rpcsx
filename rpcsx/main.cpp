@@ -1,4 +1,7 @@
 #include "audio/AlsaDevice.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <string_view>
 #include "backtrace.hpp"
 #include "gpu/DeviceCtl.hpp"
 #include "io-device.hpp"
@@ -516,6 +519,29 @@ static void guestInitDev() {
       .eventId = 1,
       .deviceId = 100,
   });
+
+  // Announce a connected controller on /dev/mbus so SysCore registers it and
+  // ShellCore/ShellUI open it (system 0 = pad; 14 would be Bluetooth HID).
+  // Override with RPCSX_MBUS_PAD="system:subsystem[:deviceId]", or "off".
+  {
+    auto padEnv = std::getenv("RPCSX_MBUS_PAD");
+    unsigned system = 0, subsystem = 0;
+    unsigned long long deviceId = 0x1000;
+    if (padEnv != nullptr) {
+      std::sscanf(padEnv, "%u:%u:%llx", &system, &subsystem, &deviceId);
+    }
+    if (padEnv == nullptr || std::string_view(padEnv) != "off") {
+    std::fprintf(stderr, "mbus: emitting connect system=%u subsystem=%u "
+                         "deviceId=0x%llx\n",
+                 system, subsystem, deviceId);
+    mbus->emitEvent({
+        .system = system,
+        .eventId = 1,
+        .deviceId = deviceId,
+        .subsystem = subsystem,
+    });
+    }
+  }
 
   auto shm = createShmDevice();
   orbis::g_context->shmDevice = shm;

@@ -20,7 +20,11 @@
 #include "vk.hpp"
 #include <chrono>
 #include <cstdio>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
+#include <utility>
 #include <fcntl.h>
 #include <set>
 #include <stop_token>
@@ -381,165 +385,142 @@ void Device::start() {
     }
   });
 
-  uint32_t gpIndex = -1;
-  GLFWgamepadstate gpState;
+  // Joysticks that GLFW reports as gamepads; logged once when they appear.
+  std::array<bool, GLFW_JOYSTICK_LAST + 1> gamepadSeen{};
 
   glfwShowWindow(window);
 
   while (true) {
     glfwPollEvents();
 
-    if (gpIndex > GLFW_JOYSTICK_LAST) {
-      for (int i = 0; i <= GLFW_JOYSTICK_LAST; ++i) {
-        if (glfwJoystickIsGamepad(i) == GLFW_TRUE) {
-          rx::print("Gamepad \"{}\" activated", glfwGetGamepadName(i));
-          gpIndex = i;
-          break;
-        }
+    // Start every frame from a neutral pad, then merge the keyboard and every
+    // connected gamepad into it, so any of them can drive the system UI.
+    kbPadState.leftStickX = 0x80;
+    kbPadState.leftStickY = 0x80;
+    kbPadState.rightStickX = 0x80;
+    kbPadState.rightStickY = 0x80;
+    kbPadState.l2 = 0;
+    kbPadState.r2 = 0;
+    kbPadState.buttons = 0;
+
+    auto key = [&](int glfwKey) {
+      return glfwGetKey(window, glfwKey) == GLFW_PRESS;
+    };
+
+    if (key(GLFW_KEY_A)) {
+      kbPadState.leftStickX = 0;
+    } else if (key(GLFW_KEY_D)) {
+      kbPadState.leftStickX = 0xff;
+    }
+    if (key(GLFW_KEY_W)) {
+      kbPadState.leftStickY = 0;
+    } else if (key(GLFW_KEY_S)) {
+      kbPadState.leftStickY = 0xff;
+    }
+    if (key(GLFW_KEY_O)) {
+      kbPadState.rightStickY = 0;
+    } else if (key(GLFW_KEY_L)) {
+      kbPadState.rightStickY = 0xff;
+    }
+    if (key(GLFW_KEY_K)) {
+      kbPadState.rightStickX = 0;
+    } else if (key(GLFW_KEY_SEMICOLON)) {
+      kbPadState.rightStickX = 0xff;
+    }
+
+    static const std::pair<int, uint32_t> kbmap[] = {
+        {GLFW_KEY_UP, kPadBtnUp},           {GLFW_KEY_DOWN, kPadBtnDown},
+        {GLFW_KEY_LEFT, kPadBtnLeft},       {GLFW_KEY_RIGHT, kPadBtnRight},
+        {GLFW_KEY_Z, kPadBtnSquare},        {GLFW_KEY_X, kPadBtnCross},
+        {GLFW_KEY_C, kPadBtnCircle},        {GLFW_KEY_V, kPadBtnTriangle},
+        {GLFW_KEY_Q, kPadBtnL1},            {GLFW_KEY_E, kPadBtnL2},
+        {GLFW_KEY_F, kPadBtnL3},            {GLFW_KEY_ESCAPE, kPadBtnPs},
+        {GLFW_KEY_I, kPadBtnR1},            {GLFW_KEY_P, kPadBtnR2},
+        {GLFW_KEY_APOSTROPHE, kPadBtnR3},   {GLFW_KEY_ENTER, kPadBtnOptions},
+    };
+    for (auto [glfwKey, button] : kbmap) {
+      if (key(glfwKey)) {
+        kbPadState.buttons |= button;
       }
-    } else if (gpIndex <= GLFW_JOYSTICK_LAST) {
-      if (!glfwJoystickIsGamepad(gpIndex)) {
-        gpIndex = -1;
+    }
+    if (kbPadState.buttons & kPadBtnL2) {
+      kbPadState.l2 = 0xff;
+    }
+    if (kbPadState.buttons & kPadBtnR2) {
+      kbPadState.r2 = 0xff;
+    }
+
+    // Keep whichever source pushes an axis furthest from its center.
+    auto mergeStick = [](uint8_t &dst, float axis) {
+      uint8_t value = axis * 127.5f + 127.5f;
+      if (std::abs(int(value) - 0x80) > std::abs(int(dst) - 0x80)) {
+        dst = value;
+      }
+    };
+    auto mergeTrigger = [](uint8_t &dst, float axis) {
+      uint8_t value = (axis + 1.0f) * 127.5f;
+      dst = std::max(dst, value);
+    };
+
+    static const uint32_t gpmap[GLFW_GAMEPAD_BUTTON_LAST + 1] = {
+        [GLFW_GAMEPAD_BUTTON_A] = kPadBtnCross,
+        [GLFW_GAMEPAD_BUTTON_B] = kPadBtnCircle,
+        [GLFW_GAMEPAD_BUTTON_X] = kPadBtnSquare,
+        [GLFW_GAMEPAD_BUTTON_Y] = kPadBtnTriangle,
+        [GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] = kPadBtnL1,
+        [GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = kPadBtnR1,
+        // Share/Back has no PS4 pad bit; use it as the touchpad click.
+        [GLFW_GAMEPAD_BUTTON_BACK] = kPadBtnTouchPad,
+        [GLFW_GAMEPAD_BUTTON_START] = kPadBtnOptions,
+        // The PS button: needed e.g. on the "connect the DUALSHOCK 4,
+        // then press the PS button" system screen.
+        [GLFW_GAMEPAD_BUTTON_GUIDE] = kPadBtnPs,
+        [GLFW_GAMEPAD_BUTTON_LEFT_THUMB] = kPadBtnL3,
+        [GLFW_GAMEPAD_BUTTON_RIGHT_THUMB] = kPadBtnR3,
+        [GLFW_GAMEPAD_BUTTON_DPAD_UP] = kPadBtnUp,
+        [GLFW_GAMEPAD_BUTTON_DPAD_RIGHT] = kPadBtnRight,
+        [GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = kPadBtnDown,
+        [GLFW_GAMEPAD_BUTTON_DPAD_LEFT] = kPadBtnLeft};
+
+    for (int jid = 0; jid <= GLFW_JOYSTICK_LAST; ++jid) {
+      if (glfwJoystickIsGamepad(jid) != GLFW_TRUE) {
+        gamepadSeen[jid] = false;
+        continue;
+      }
+      if (!gamepadSeen[jid]) {
+        gamepadSeen[jid] = true;
+        rx::print("Gamepad {} \"{}\" activated\n", jid,
+                  glfwGetGamepadName(jid));
+      }
+
+      GLFWgamepadstate gpState;
+      if (glfwGetGamepadState(jid, &gpState) != GLFW_TRUE) {
+        continue;
+      }
+
+      mergeStick(kbPadState.leftStickX, gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_X]);
+      mergeStick(kbPadState.leftStickY, gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_Y]);
+      mergeStick(kbPadState.rightStickX,
+                 gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_X]);
+      mergeStick(kbPadState.rightStickY,
+                 gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y]);
+      mergeTrigger(kbPadState.l2,
+                   gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER]);
+      mergeTrigger(kbPadState.r2,
+                   gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER]);
+
+      for (int i = 0; i <= GLFW_GAMEPAD_BUTTON_LAST; ++i) {
+        if (gpState.buttons[i] == GLFW_PRESS) {
+          kbPadState.buttons |= gpmap[i];
+        }
       }
     }
 
-    if (gpIndex <= GLFW_JOYSTICK_LAST) {
-      if (glfwGetGamepadState(gpIndex, &gpState) == GLFW_TRUE) {
-        kbPadState.leftStickX =
-            gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_X] * 127.5f + 127.5f;
-        kbPadState.leftStickY =
-            gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_Y] * 127.5f + 127.5f;
-        kbPadState.rightStickX =
-            gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_X] * 127.5f + 127.5f;
-        kbPadState.rightStickY =
-            gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y] * 127.5f + 127.5f;
-        kbPadState.l2 =
-            (gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] + 1.0f) * 127.5f;
-        kbPadState.r2 =
-            (gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] + 1.0f) * 127.5f;
-        kbPadState.buttons = 0;
-
-        if (kbPadState.l2 == 0xFF) {
-          kbPadState.buttons |= kPadBtnL2;
-        }
-
-        if (kbPadState.r2 == 0xFF) {
-          kbPadState.buttons |= kPadBtnR2;
-        }
-
-        static const uint32_t gpmap[GLFW_GAMEPAD_BUTTON_LAST + 1] = {
-            [GLFW_GAMEPAD_BUTTON_A] = kPadBtnCross,
-            [GLFW_GAMEPAD_BUTTON_B] = kPadBtnCircle,
-            [GLFW_GAMEPAD_BUTTON_X] = kPadBtnSquare,
-            [GLFW_GAMEPAD_BUTTON_Y] = kPadBtnTriangle,
-            [GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] = kPadBtnL1,
-            [GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = kPadBtnR1,
-            // Share/Back has no PS4 pad bit; use it as the touchpad click.
-            [GLFW_GAMEPAD_BUTTON_BACK] = kPadBtnTouchPad,
-            [GLFW_GAMEPAD_BUTTON_START] = kPadBtnOptions,
-            // The PS button: needed e.g. on the "connect the DUALSHOCK 4,
-            // then press the PS button" system screen.
-            [GLFW_GAMEPAD_BUTTON_GUIDE] = kPadBtnPs,
-            [GLFW_GAMEPAD_BUTTON_LEFT_THUMB] = kPadBtnL3,
-            [GLFW_GAMEPAD_BUTTON_RIGHT_THUMB] = kPadBtnR3,
-            [GLFW_GAMEPAD_BUTTON_DPAD_UP] = kPadBtnUp,
-            [GLFW_GAMEPAD_BUTTON_DPAD_RIGHT] = kPadBtnRight,
-            [GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = kPadBtnDown,
-            [GLFW_GAMEPAD_BUTTON_DPAD_LEFT] = kPadBtnLeft};
-
-        for (int i = 0; i <= GLFW_GAMEPAD_BUTTON_LAST; ++i) {
-          if (gpState.buttons[i] == GLFW_PRESS) {
-            kbPadState.buttons |= gpmap[i];
-          }
-        }
-
-        // Keep Escape as a PS button fallback while a gamepad is active (some
-        // pads/drivers don't expose the guide button).
-        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-          kbPadState.buttons |= kPadBtnPs;
-        }
-      }
-    } else {
-      kbPadState.leftStickX = 0x80;
-      kbPadState.leftStickY = 0x80;
-      kbPadState.rightStickX = 0x80;
-      kbPadState.rightStickY = 0x80;
-      kbPadState.buttons = 0;
-
-      if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) {
-        kbPadState.leftStickX = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) {
-        kbPadState.leftStickX = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
-        kbPadState.leftStickY = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) {
-        kbPadState.leftStickY = 0xff;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_O) == GLFW_PRESS) {
-        kbPadState.rightStickY = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_L) == GLFW_PRESS) {
-        kbPadState.rightStickY = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_K) == GLFW_PRESS) {
-        kbPadState.rightStickX = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_SEMICOLON) == GLFW_PRESS) {
-        kbPadState.rightStickX = 0xff;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnUp;
-      }
-      if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnDown;
-      }
-      if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnLeft;
-      }
-      if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnRight;
-      }
-      if (glfwGetKey(window, GLFW_KEY_Z) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnSquare;
-      }
-      if (glfwGetKey(window, GLFW_KEY_X) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnCross;
-      }
-      if (glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnCircle;
-      }
-      if (glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnTriangle;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnL1;
-      }
-      if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnL2;
-        kbPadState.l2 = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnL3;
-      }
-      if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnPs;
-      }
-      if (glfwGetKey(window, GLFW_KEY_I) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnR1;
-      }
-      if (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnR2;
-        kbPadState.r2 = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_APOSTROPHE) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnR3;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_ENTER) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnOptions;
-      }
+    if (kbPadState.l2 == 0xff) {
+      kbPadState.buttons |= kPadBtnL2;
+    }
+    if (kbPadState.r2 == 0xff) {
+      kbPadState.buttons |= kPadBtnR2;
     }
 
     kbPadState.timestamp =

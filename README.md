@@ -56,7 +56,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 | GPU (llvmpipe / WSL2) | ⚠️ Works, CPU-rendered and slow |
 | System UI rendering (boot logo, dialogs, controller screen) | ✅ Renders |
 | Audio | ✅ Through ALSA (PulseAudio/PipeWire) |
-| Controller input reaching the system UI | ❌ In progress |
+| Controller input reaching the system UI | ✅ Keyboard and gamepads (DualShock 4, Xbox, …) |
 | Video decode/encode daemons (SceVdecProxy / SceVencProxy) | ⚠️ In progress — their exit makes SysCore shut down |
 | Intermittent SIGBUS in ShellCore / ShellUI | ❌ Under investigation |
 | Games | ❌ Out of scope for now |
@@ -171,8 +171,9 @@ directory; the GPU process writes `log-gpu.txt`.
 
 ## Controls
 
-A connected gamepad (DualShock 4, Xbox, …) is detected automatically. Without
-one, the keyboard is used while the RPCSX window has focus.
+Every connected gamepad (DualShock 4, Xbox, …) is detected automatically,
+including ones plugged in while RPCSX runs. The keyboard works at the same time
+while the RPCSX window has focus: all inputs are merged into one controller.
 
 | Keyboard | PS4 | Keyboard | PS4 |
 |---|---|---|---|
@@ -184,8 +185,7 @@ one, the keyboard is used while the RPCSX window has focus.
 | `Q` / `E` | L1 / L2 | `I` / `P` | R1 / R2 |
 
 On a gamepad, the guide button is the PS button and Back/Share is the
-touchpad click. `Esc` keeps working as the PS button while a gamepad is
-connected.
+touchpad click.
 
 ## Configuration
 
@@ -193,6 +193,7 @@ connected.
 |---|---|
 | `RPCSX_LOG_LEVEL` | Kernel log level: `fatal`, `error`, `todo`, `success`, `warning`, `notice` (default) or `trace`. Lower levels run noticeably smoother; `trace` also prints symbolized backtraces. |
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
+| `RPCSX_MBUS_PAD` | Controller-connected event sent on `/dev/mbus` at boot, as `system:subsystem[:deviceId]` (default `0:0:1000`), or `off` to send none. |
 
 ## Debugging tools
 
@@ -200,6 +201,7 @@ connected.
 |---|---|
 | `RPCSX_TRACE_PM4=1` | Print every PM4 packet processed by the graphics pipes. |
 | `RPCSX_DEBUG_GPU_RANGES=1` | Print the VM slot behind each memory range the GPU validates. |
+| `RPCSX_TRACE_HID=1` | Print every `/dev/hid` ioctl with its first argument words. |
 
 The GPU also reports PM4 packets that stall a ring for more than two seconds,
 dumps the command stream around unknown packet types, logs the first use of
@@ -215,6 +217,14 @@ Compared to upstream RPCSX:
 - New `/dev/icc_fan` device reporting a healthy fan (its absence made
   ShellCore show the temperature warning and shut down).
 - `/dev/uvd` answers the firmware version check SceVdecProxy requires.
+
+**Input**
+- A controller-connected event (`system` 0) is sent on `/dev/mbus` at boot.
+  SceSysCore registers the pad and ShellCore/ShellUI then open and read it
+  through `/dev/hid`; without it the system UI never opened a pad.
+- The keyboard and every connected gamepad are merged into one pad state
+  (previously only the first gamepad was read and the keyboard was ignored).
+- Gamepad PS and Share buttons mapped.
 
 **Kernel**
 - Fixed a race on thread creation that passed a null host thread handle to
@@ -235,15 +245,15 @@ Compared to upstream RPCSX:
   empty indexed draws; drop queued command buffers of exited processes.
 - Separate Vulkan scheduler for the cache-update thread and serialized queue
   submission/presentation.
-- Gamepad PS and Share buttons mapped.
 
 **Build**
 - Builds with GCC 15.
 
 ## Known issues
 
-- **Controller input** does not reach the system UI yet: several `/dev/hid`
-  requests used by `libScePad` are not implemented.
+- Some `/dev/hid` and `/dev/mbus` requests are still stubs (pad sub-device
+  info `0x8010480c`, `SCE_MBUS_KMOD_IOCTL_GET_DEVICE_INFO`); the controller
+  works without them, but its audio and extended info are not reported.
 - **SceVencProxy** still fails during initialization; when a resident daemon
   dies, SceSysCore shuts the system down.
 - **Intermittent SIGBUS** in ShellCore/ShellUI (inside RPCSX's memory mapping

@@ -64,3 +64,6 @@ rpcs3/git-version.h
 
 log-*.txt
 tty.txt
+
+# Firmware dump (never commit)
+/md0/
