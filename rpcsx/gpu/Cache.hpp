@@ -580,7 +580,14 @@ public:
   // them there (once per signal instead of once per tag release).
   void deferFlushWait(Scheduler &scheduler,
                       std::vector<std::shared_ptr<Entry>> resources);
-  void waitDeferredFlushes();
+  // flushDirty: also write back image buffers queued by markImageBufferDirty.
+  // Only safe where no tag holds acquired entries (EOP / RELEASE_MEM).
+  void waitDeferredFlushes(bool flushDirty = true);
+  void markImageBufferDirty(Scheduler &scheduler, std::shared_ptr<Entry> entry);
+  // Writes back queued image buffers overlapping `range` through `tag`;
+  // returns whether anything was recorded (caller submits and waits).
+  bool flushDirtyImageBuffers(Tag &tag, rx::AddressRange range);
+  static bool batchWriteback();
 
   // Runs `fn` once the GPU has finished the work submitted so far on
   // `scheduler` (at the next EOP / RELEASE_MEM, or as soon as enough releases
@@ -641,6 +648,8 @@ private:
   std::vector<Scheduler *> mDeferredFlushSchedulers;
   std::vector<std::shared_ptr<Entry>> mDeferredFlushResources;
   std::vector<std::function<void()>> mDeferredReleases;
+  std::vector<std::pair<Scheduler *, std::shared_ptr<Entry>>>
+      mDirtyImageBuffers;
 
   rx::MemoryTableWithPayload<std::shared_ptr<Entry>>
       mTables[static_cast<std::size_t>(EntryType::Count)];
