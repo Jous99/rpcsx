@@ -195,6 +195,8 @@ touchpad click.
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
 | `RPCSX_GPU_REBAR` | `0` keeps GPU-visible guest buffers in system RAM even when Resizable BAR exposes CPU-mappable VRAM (default: use VRAM when available). |
 | `RPCSX_GPU_ASYNC_DRAWS` | `0` waits for the GPU after every draw and dispatch instead of recycling their pooled resources once the GPU is done. |
+| `RPCSX_GPU_COPY_ON_WRITE` | `0` waits for the GPU before refreshing a guest buffer it may still read, instead of giving that range a fresh buffer. |
+| `RPCSX_GPU_BATCH_WRITEBACK` | Experimental: `1` writes rendered surfaces back to guest memory once per EOP instead of after every draw (cuts tiling traffic ~5×, but the system UI still renders wrong with it). |
 | `RPCSX_GPU_SYNC_AT_EOP` | `0` waits for the GPU after every image write-back instead of only at `EVENT_WRITE_EOP`/`RELEASE_MEM`. |
 | `RPCSX_GPU_DELAYED_FLUSH` | `1` writes image buffers back to guest memory lazily. Off by default: other processes' GPU caches miss the pending write-back and render stale data. |
 | `RPCSX_MBUS_PAD` | Controller-connected event sent on `/dev/mbus` at boot, as `system:subsystem[:deviceId]` (default `0:0:1000`), or `off` to send none. |
@@ -207,7 +209,7 @@ touchpad click.
 | `RPCSX_DEBUG_GPU_RANGES=1` | Print the VM slot behind each memory range the GPU validates. |
 | `RPCSX_TRACE_HID=1` | Print every `/dev/hid` ioctl with its first argument words. |
 | `RPCSX_SYSCALL_PROFILE=1` | Every 2 s, report guest threads issuing more than 1000 syscalls/s and their top syscalls (finds guest busy loops). `2` also reports every syscall blocking over 100 ms. |
-| `RPCSX_DEBUG_GPU_WAITS=1` | Every 5 s, list the source lines where the GPU thread waited on the GPU, with count and total time. |
+| `RPCSX_DEBUG_GPU_WAITS=1` | Every 5 s, list the source lines where the GPU thread waited on the GPU, with count and total time, and the tiling/detiling traffic. |
 | `RPCSX_TRACE_UMTX=<addr>` | Log waits on and wakeups of one guest condition variable; `pid:<pid>` logs every one of that process. |
 | `RPCSX_TRACE_GC_EVENTS=1` | Timestamped log of graphics core kevent registrations, emissions and deliveries. |
 | `RPCSX_LEGACY_KEVENT`, `RPCSX_LEGACY_PIPE`, `RPCSX_LEGACY_SOCKET`, `RPCSX_LEGACY_ALSA` | Restore the pre-optimization behaviour of each fix below, for A/B testing. |
@@ -256,6 +258,8 @@ Compared to upstream RPCSX:
   descriptor sets, memory tables and tag storage return to the pools once the
   GPU is done (at the next EOP, or every 16 releases). The CPU only waits
   before it overwrites or reads back a GPU-visible guest buffer.
+- Refreshing a guest buffer an earlier draw may still read gives that range a
+  fresh buffer (copy-on-write) instead of waiting for the GPU.
 - GPU-visible guest buffers use CPU-mappable VRAM when Resizable BAR is
   available instead of system RAM, which cut GPU time per draw from ~21 ms
   (PCIe stalls) to ~2 ms.
@@ -295,6 +299,10 @@ Compared to upstream RPCSX:
   path) — not caused by `/dev/shm` exhaustion.
 - `Scheduler::submit()` still waits for the previous submission before
   queueing the next one.
+- Every draw that renders to a surface re-tiles the whole surface back to
+  guest memory (~2 GB/s for the system UI). Batching it per EOP
+  (`RPCSX_GPU_BATCH_WRITEBACK=1`) renders wrong: some reader still sees the
+  surface before its write-back.
 - Intermittent GPU abort `unexpected pm4 packet type 0` and ShellUI
   `thread exits with resources held` (seen rarely, not tied to the changes
   above in A/B runs).

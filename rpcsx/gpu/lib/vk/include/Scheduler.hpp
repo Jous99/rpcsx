@@ -194,6 +194,13 @@ public:
   std::uint64_t createExternalSubmit() { return mNextSignal++; }
   // Timeline value signaled by the most recent submit().
   std::uint64_t getLastSubmitValue() const { return mNextSignal - 1; }
+  // Timeline value the commands being recorded now will signal.
+  std::uint64_t getNextSubmitValue() const { return mNextSignal; }
+  // Whether the GPU has finished the submission that signals `value`
+  // (non-blocking).
+  bool isComplete(std::uint64_t value) const {
+    return mSemaphore.getCounterValue() >= value;
+  }
   void wait(std::source_location location =
                 std::source_location::current()) const {
     if (!vk::gpuWaitProfileEnabled()) {

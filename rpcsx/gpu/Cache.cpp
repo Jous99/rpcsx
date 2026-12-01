@@ -692,6 +692,9 @@ struct Cache::Entry : rx::RcBase {
   Cache::TagStorage *acquiredTag = nullptr;
   TagId tagId{};
   bool hasDelayedFlush = false;
+  // Set by release() when the write-back should be batched until the next
+  // EOP (Cache::markImageBufferDirty).
+  bool pendingEopFlush = false;
   rx::AddressRange addressRange;
   EntryType type;
   std::atomic<Access> acquiredAccess = Access::None;
@@ -782,6 +785,15 @@ struct CachedBuffer : Cache::Entry {
 
 struct CachedHostVisibleBuffer : CachedBuffer {
   using CachedBuffer::update;
+
+  // Last scheduler submission that may read this buffer on the GPU.
+  Scheduler *gpuUseScheduler = nullptr;
+  std::uint64_t gpuUseValue = 0;
+
+  bool inUseByGpu() const {
+    return gpuUseScheduler != nullptr &&
+           !gpuUseScheduler->isComplete(gpuUseValue);
+  }
 
   bool expensive() {
     return !rx::g_config.disableGpuCache &&
@@ -1034,6 +1046,13 @@ struct CachedImageBuffer : Cache::Entry {
     }
 
     if (locked) {
+      return false;
+    }
+
+    // Re-tiling the whole surface after every draw cost ~2.8 GB/s of GPU
+    // work for the system UI; write it back once, at the next EOP, instead.
+    if (Cache::syncFlushesAtEop() && Cache::batchWriteback()) {
+      pendingEopFlush = true;
       return false;
     }
 
@@ -1573,6 +1592,14 @@ Cache::Sampler Cache::Tag::getSampler(const SamplerKey &key) {
 }
 
 Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
+  // Image write-backs batched until EOP must land before anything in this
+  // process reads that memory, even when its buffer is already cached.
+  if ((access & Access::Read) != Access::None &&
+      mParent->flushDirtyImageBuffers(*this, range)) {
+    mScheduler->submit();
+    mScheduler->wait();
+  }
+
   auto &table = mParent->getTable(EntryType::HostVisibleBuffer);
   auto it = table.queryArea(range.beginAddress());
 
@@ -1624,19 +1651,49 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
         getScheduler().wait();
       }
 
+      // The CPU is about to overwrite the whole buffer from guest memory. If
+      // an earlier draw may still read it on the GPU, give this range a fresh
+      // buffer instead of waiting; the old one stays alive in that draw's tag
+      // storage until the GPU is done with it.
+      static const bool copyOnWrite = [] {
+        auto value = std::getenv("RPCSX_GPU_COPY_ON_WRITE");
+        return value == nullptr || value[0] != '0';
+      }();
+      if (Cache::asyncDraws() && copyOnWrite && cached->inUseByGpu()) {
+        auto fresh = std::make_shared<CachedHostVisibleBuffer>();
+        fresh->addressRange = addressRange;
+        fresh->buffer = vk::Buffer::Allocate(
+            vk::getHostVisibleMemory(), addressRange.size(),
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+
+        // Hand the acquisition over from the old entry to the fresh one.
+        cached->acquiredTag = nullptr;
+        cached->acquiredAccess.store(Access::None, std::memory_order::release);
+        cached->acquiredAccess.notify_one();
+
+        it.get() = fresh;
+        mStorage->mAcquiredMemoryResources.push_back(fresh);
+        cached = fresh.get();
+        cached->acquire(this, access);
+      } else if (Cache::asyncDraws() && cached->inUseByGpu()) {
+        getScheduler().wait();
+      }
+
       mParent->trackUpdate(
           EntryType::HostVisibleBuffer, addressRange, it.get(), getReadId(),
           (access & Access::Write) == Access::None && cached->expensive());
-      // The CPU overwrites the buffer; with async draws an earlier draw may
-      // still be reading it.
-      if (Cache::asyncDraws()) {
-        getScheduler().wait();
-      }
       amdgpu::RemoteMemory memory{mParent->mVmId};
       cached->update(addressRange,
                      memory.getPointer(addressRange.beginAddress()));
     }
   }
+
+  cached->gpuUseScheduler = &getScheduler();
+  cached->gpuUseValue = getScheduler().getNextSubmitValue();
 
   auto offset = range.beginAddress() - addressRange.beginAddress();
   return {
@@ -1967,7 +2024,9 @@ Cache::ImageBuffer Cache::Tag::getImageBuffer(const ImageBufferKey &key,
   auto cached = std::static_pointer_cast<CachedImageBuffer>(it.get());
   cached->acquire(this, access);
 
-  if ((access & Access::Read) != Access::None) {
+  // A buffer with a pending write-back holds newer data than guest memory;
+  // refreshing it from memory would load stale contents.
+  if ((access & Access::Read) != Access::None && !cached->hasDelayedFlush) {
     if (!cached->expensive() ||
         testHostInvalidations(getDevice(), mParent->mVmId, range.beginAddress(),
                               range.size()) ||
@@ -2318,6 +2377,10 @@ void Cache::Tag::release() {
     mStorage->mAcquiredImageBufferResources.pop_back();
     if (resource->release(this)) {
       hasSubmits = true;
+    }
+    if (resource->pendingEopFlush) {
+      resource->pendingEopFlush = false;
+      mParent->markImageBufferDirty(*mScheduler, resource);
     }
 
     tmpResources.push_back(std::move(resource));
@@ -2970,7 +3033,71 @@ void Cache::deferFlushWait(Scheduler &scheduler,
   }
 }
 
-void Cache::waitDeferredFlushes() {
+bool Cache::batchWriteback() {
+  // Experimental, off by default: the system UI still renders wrong with it
+  // (some reader sees a surface before its write-back). Set
+  // RPCSX_GPU_BATCH_WRITEBACK=1 to write image buffers back once per EOP.
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_BATCH_WRITEBACK");
+    return value != nullptr && value[0] == '1';
+  }();
+  return enabled;
+}
+
+void Cache::markImageBufferDirty(Scheduler &scheduler,
+                                 std::shared_ptr<Entry> entry) {
+  std::lock_guard lock(mDeferredFlushMtx);
+  for (auto &[sched, dirty] : mDirtyImageBuffers) {
+    if (dirty == entry) {
+      return;
+    }
+  }
+  mDirtyImageBuffers.emplace_back(&scheduler, std::move(entry));
+}
+
+bool Cache::flushDirtyImageBuffers(Tag &tag, rx::AddressRange range) {
+  std::vector<std::shared_ptr<Entry>> overlapping;
+  {
+    std::lock_guard lock(mDeferredFlushMtx);
+    if (mDirtyImageBuffers.empty()) {
+      return false;
+    }
+    std::erase_if(mDirtyImageBuffers, [&](auto &dirty) {
+      if (!dirty.second->addressRange.intersects(range)) {
+        return false;
+      }
+      overlapping.push_back(dirty.second);
+      return true;
+    });
+  }
+
+  bool flushed = false;
+  for (auto &entry : overlapping) {
+    auto imageBuffer = static_cast<CachedImageBuffer *>(entry.get());
+    if (imageBuffer->flush(tag, tag.getScheduler(), imageBuffer->addressRange)) {
+      flushed = true;
+    }
+  }
+  return flushed;
+}
+
+void Cache::waitDeferredFlushes(bool flushDirty) {
+  if (flushDirty) {
+    std::vector<std::pair<Scheduler *, std::shared_ptr<Entry>>> dirty;
+    {
+      std::lock_guard lock(mDeferredFlushMtx);
+      dirty.swap(mDirtyImageBuffers);
+    }
+    for (auto &[scheduler, entry] : dirty) {
+      auto tag = createTag(*scheduler);
+      auto imageBuffer = static_cast<CachedImageBuffer *>(entry.get());
+      if (imageBuffer->flush(tag, *scheduler, imageBuffer->addressRange)) {
+        scheduler->submit();
+        deferFlushWait(*scheduler, {entry});
+      }
+    }
+  }
+
   std::vector<Scheduler *> schedulers;
   std::vector<std::shared_ptr<Entry>> resources;
   std::vector<std::function<void()>> releases;
@@ -3013,7 +3140,8 @@ void Cache::deferUntilGpuDone(Scheduler &scheduler, std::function<void()> fn) {
     drain = mDeferredReleases.size() >= kMaxPendingReleases;
   }
   if (drain) {
-    waitDeferredFlushes();
+    // Called from inside Tag::release: acquired entries can't be flushed here.
+    waitDeferredFlushes(false);
   }
 }
 
