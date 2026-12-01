@@ -35,6 +35,11 @@ class Scheduler {
   unsigned mQueueFamily;
   vk::CommandPool mCommandPool;
   vk::CommandBuffer mCommandBuffer;
+  // Command buffer of the last submission. vk::CommandBuffer never frees its
+  // handle, so every submit used to leak one (~30 MB/s of host memory at the
+  // system UI's submission rate); it is freed once the next submit has waited
+  // for that submission to complete.
+  VkCommandBuffer mInFlightCommandBuffer = VK_NULL_HANDLE;
   bool mIsEmpty = false;
 
   std::uint64_t mNextSignal = 1;
@@ -102,9 +107,17 @@ public:
         .pSignalSemaphoreInfos = &signalSemSubmitInfo,
     };
 
+    VkCommandBuffer submittedCommandBuffer = mCommandBuffer.getHandle();
     mCommandBuffer = mCommandPool.createOneTimeSubmitBuffer();
 
     wait();
+
+    // The previous submission is complete, so its command buffer is free.
+    if (mInFlightCommandBuffer != VK_NULL_HANDLE) {
+      vkFreeCommandBuffers(vk::context->device, mCommandPool.getHandle(), 1,
+                           &mInFlightCommandBuffer);
+    }
+    mInFlightCommandBuffer = submittedCommandBuffer;
 
     {
       std::lock_guard queueLock(getQueueSubmitMutex());
