@@ -253,6 +253,12 @@ long AlsaDevice::write(void *buf, long len) {
     }
 
     if (r == 0 || r == -EAGAIN) {
+      // The PCM is non-blocking: sleep until the device has room instead of
+      // retrying snd_pcm_writei in a loop, which kept a core at 100%.
+      static const bool legacyAlsa = std::getenv("RPCSX_LEGACY_ALSA") != nullptr;
+      if (!legacyAlsa) {
+        snd_pcm_wait(mPCMHandle, 100);
+      }
       continue;
     }
 

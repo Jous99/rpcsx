@@ -13,6 +13,8 @@
 #include "shader/glsl.hpp"
 #include "shader/spv.hpp"
 #include "vk.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -858,7 +860,23 @@ struct CachedImageBuffer : Cache::Entry {
   unsigned height = 1;
   unsigned depth = 1;
 
-  bool expensive() { return false; }
+  // Whether writes to this buffer are flushed back to guest memory lazily
+  // (pages protected, copied back when the guest CPU or a GPU read in this
+  // cache needs them) instead of at every tag release.
+  bool expensive() {
+    static const bool delayedFlush = [] {
+      // Off by default: other processes' caches (e.g. GnmCompositor reading
+      // ShellUI's surface) don't see a write-back pending in this cache, so
+      // they read stale memory. RPCSX_GPU_DELAYED_FLUSH=1 enables it.
+      auto value = std::getenv("RPCSX_GPU_DELAYED_FLUSH");
+      return value != nullptr && value[0] == '1';
+    }();
+    if (!delayedFlush || rx::g_config.disableGpuCache) {
+      return false;
+    }
+
+    return !(isLinear() && info.totalTiledSize < rx::mem::pageSize);
+  }
 
   [[nodiscard]] bool isLinear() const {
     return tileMode.arrayMode() == kArrayModeLinearGeneral ||
@@ -1425,6 +1443,7 @@ Cache::Shader Cache::Tag::getShader(const ShaderKey &key,
     }
 
     rx::print(stderr, "{}", shader::glsl::decompile(converted->spv));
+
     // if (auto opt = shader::spv::optimize(converted->spv)) {
     //   converted->spv = std::move(*opt);
     //   std::fprintf(stderr, "opt: %s",
@@ -2265,7 +2284,12 @@ void Cache::Tag::release() {
   if (hasSubmits) {
     hasSubmits = false;
     mScheduler->submit();
-    mScheduler->wait();
+    if (Cache::syncFlushesAtEop()) {
+      mParent->deferFlushWait(*mScheduler, std::move(tmpResources));
+      tmpResources.clear();
+    } else {
+      mScheduler->wait();
+    }
   }
 
   while (!mStorage->mAcquiredMemoryResources.empty()) {
@@ -2870,6 +2894,41 @@ void Cache::trackUpdate(EntryType type, rx::AddressRange range,
 
   if (watchChanges) {
     mDevice->watchWrites(mVmId, range.beginAddress(), range.size());
+  }
+}
+
+bool Cache::syncFlushesAtEop() {
+  // On by default; RPCSX_GPU_SYNC_AT_EOP=0 waits after every tag release.
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_SYNC_AT_EOP");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
+void Cache::deferFlushWait(Scheduler &scheduler,
+                           std::vector<std::shared_ptr<Entry>> resources) {
+  std::lock_guard lock(mDeferredFlushMtx);
+  if (std::find(mDeferredFlushSchedulers.begin(),
+                mDeferredFlushSchedulers.end(),
+                &scheduler) == mDeferredFlushSchedulers.end()) {
+    mDeferredFlushSchedulers.push_back(&scheduler);
+  }
+  for (auto &resource : resources) {
+    mDeferredFlushResources.push_back(std::move(resource));
+  }
+}
+
+void Cache::waitDeferredFlushes() {
+  std::vector<Scheduler *> schedulers;
+  std::vector<std::shared_ptr<Entry>> resources;
+  {
+    std::lock_guard lock(mDeferredFlushMtx);
+    schedulers.swap(mDeferredFlushSchedulers);
+    resources.swap(mDeferredFlushResources);
+  }
+  for (auto scheduler : schedulers) {
+    scheduler->wait();
   }
 }
 

@@ -2,6 +2,17 @@
 
 #include "vk.hpp"
 #include <chrono>
+#include <source_location>
+
+namespace vk {
+// RPCSX_DEBUG_GPU_WAITS=1: every 5 s, print where the CPU blocked waiting on
+// the GPU (Scheduler::wait call sites), how often and for how long.
+bool gpuWaitProfileEnabled();
+void gpuWaitProfileRecord(const std::source_location &location,
+                          std::chrono::steady_clock::duration took);
+} // namespace vk
+#include <chrono>
+#include <source_location>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -168,7 +179,18 @@ public:
   // }
 
   std::uint64_t createExternalSubmit() { return mNextSignal++; }
-  void wait() const { mSemaphore.wait(mNextSignal - 1, UINT64_MAX); }
+  // Timeline value signaled by the most recent submit().
+  std::uint64_t getLastSubmitValue() const { return mNextSignal - 1; }
+  void wait(std::source_location location =
+                std::source_location::current()) const {
+    if (!vk::gpuWaitProfileEnabled()) {
+      mSemaphore.wait(mNextSignal - 1, UINT64_MAX);
+      return;
+    }
+    auto start = std::chrono::steady_clock::now();
+    mSemaphore.wait(mNextSignal - 1, UINT64_MAX);
+    vk::gpuWaitProfileRecord(location, std::chrono::steady_clock::now() - start);
+  }
 
   VkSemaphore getSemaphoreHandle() const { return mSemaphore.getHandle(); }
 

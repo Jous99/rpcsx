@@ -5,7 +5,11 @@
 #include "orbis/thread.hpp"
 #include "orbis/utils/Logs.hpp"
 #include "rx/Serializer.hpp"
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 
 namespace orbis {
 struct UmtxKey {
@@ -390,6 +394,50 @@ orbis::ErrorCode orbis::umtx_set_ceiling(Thread *thread, ptr<umutex> m,
   return ErrorCode::NOSYS;
 }
 
+namespace {
+// RPCSX_TRACE_UMTX=<guest address>: log waits on and wakeups of one ucond.
+// RPCSX_TRACE_UMTX=pid:<pid>: log every ucond operation of that process.
+struct UmtxTraceFilter {
+  std::uint64_t address = 0;
+  int pid = -1;
+};
+
+const UmtxTraceFilter &umtxTraceFilter() {
+  static const UmtxTraceFilter filter = [] {
+    UmtxTraceFilter result;
+    auto value = std::getenv("RPCSX_TRACE_UMTX");
+    if (value == nullptr) {
+      return result;
+    }
+    if (std::string_view(value).starts_with("pid:")) {
+      result.pid = std::atoi(value + 4);
+    } else {
+      result.address = std::strtoull(value, nullptr, 16);
+    }
+    return result;
+  }();
+  return filter;
+}
+
+void umtxTrace(const char *what, orbis::Thread *thread, const void *address,
+               std::uint64_t value) {
+  auto &filter = umtxTraceFilter();
+  bool match = (filter.address != 0 &&
+                reinterpret_cast<std::uint64_t>(address) == filter.address) ||
+               (filter.pid >= 0 && int(thread->tproc->pid) == filter.pid);
+  if (!match) {
+    return;
+  }
+  auto now = std::chrono::duration<double, std::milli>(
+                 std::chrono::steady_clock::now().time_since_epoch())
+                 .count();
+  std::fprintf(stderr,
+               "[umtxtrace] %.1f ms %s cv %p pid %d tid %d %s value %#llx\n",
+               now, what, address, int(thread->tproc->pid), int(thread->tid),
+               thread->name.c_str(), (unsigned long long)value);
+}
+} // namespace
+
 orbis::ErrorCode orbis::umtx_cv_wait(Thread *thread, ptr<ucond> cv,
                                      ptr<umutex> m, std::uint64_t ut,
                                      ulong wflags) {
@@ -418,6 +466,7 @@ orbis::ErrorCode orbis::umtx_cv_wait(Thread *thread, ptr<ucond> cv,
     }
   }
 
+  umtxTrace("cv_wait begin (timeout us)", thread, cv, ut);
   auto [chain, key, lock] = umtxStorage->getUmtxChain0(thread, cv->flags, cv);
   auto node = chain.enqueue(key, thread);
 
@@ -460,6 +509,8 @@ orbis::ErrorCode orbis::umtx_cv_wait(Thread *thread, ptr<ucond> cv,
     }
   }
 
+  umtxTrace(node->second.thr != thread ? "cv_wait woken" : "cv_wait end",
+            thread, cv, std::uint64_t(result));
   if (node->second.thr != thread) {
     result = {};
   } else {
@@ -472,6 +523,7 @@ orbis::ErrorCode orbis::umtx_cv_wait(Thread *thread, ptr<ucond> cv,
 
 orbis::ErrorCode orbis::umtx_cv_signal(Thread *thread, ptr<ucond> cv) {
   ORBIS_LOG_TRACE(__FUNCTION__, thread->tid, cv);
+  umtxTrace("cv_signal", thread, cv, 0);
   auto [chain, key, lock] = umtxStorage->getUmtxChain0(thread, cv->flags, cv);
   if (key.pid == 0) {
     // IPC workaround (TODO)
@@ -487,6 +539,7 @@ orbis::ErrorCode orbis::umtx_cv_signal(Thread *thread, ptr<ucond> cv) {
 
 orbis::ErrorCode orbis::umtx_cv_broadcast(Thread *thread, ptr<ucond> cv) {
   ORBIS_LOG_TRACE(__FUNCTION__, thread->tid, cv);
+  umtxTrace("cv_broadcast", thread, cv, 0);
   auto [chain, key, lock] = umtxStorage->getUmtxChain0(thread, cv->flags, cv);
   chain.notify_all(key);
   cv->has_waiters.store(0, std::memory_order::relaxed);

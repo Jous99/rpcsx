@@ -2,6 +2,20 @@
 
 #include "thread/Process.hpp"
 #include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+
+bool orbis::traceGcEvents() {
+  static const bool enabled = std::getenv("RPCSX_TRACE_GC_EVENTS") != nullptr;
+  return enabled;
+}
+
+double orbis::gcEventNowMs() {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
 
 orbis::KNote::~KNote() {
   while (!emitters.empty()) {
@@ -57,6 +71,7 @@ void orbis::EventEmitter::emit(
     sshort filter, void *userData,
     std::optional<intptr_t> (*filterFn)(void *userData, KNote *note)) {
   std::lock_guard lock(mutex);
+  int matched = 0;
 
   for (auto note : notes) {
     if (note->event.filter != filter) {
@@ -73,7 +88,18 @@ void orbis::EventEmitter::emit(
       note->event.data = *data;
       note->triggered = true;
       note->queue->cv.notify_all(note->queue->mtx);
+      ++matched;
+      if (traceGcEvents() && filter == kEvFiltGraphicsCore) {
+        std::fprintf(stderr, "[gcev] %.3f emit-hit ident %#llx queue %p\n",
+                     gcEventNowMs(), (unsigned long long)note->event.ident,
+                     static_cast<void *>(note->queue));
+      }
     }
+  }
+
+  if (traceGcEvents() && filter == kEvFiltGraphicsCore && matched == 0) {
+    std::fprintf(stderr, "[gcev] %.3f emit-miss (no waiting note)\n",
+                 gcEventNowMs());
   }
 }
 

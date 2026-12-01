@@ -73,6 +73,10 @@ struct KEvent {
 };
 
 struct EventEmitter;
+
+// RPCSX_TRACE_GC_EVENTS=1: timestamped log of graphics core event traffic.
+bool traceGcEvents();
+double gcEventNowMs();
 struct KQueue;
 struct KNote {
   rx::shared_mutex mutex;

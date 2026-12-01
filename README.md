@@ -52,7 +52,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 |---|---|
 | Boot chain (mini-syscore → SysCore → ShellCore → ShellUI) | ✅ Boots |
 | System services (Remote Play, cloud, music, WebRTC, …) | ✅ Start |
-| GPU (real Vulkan GPU) | ✅ Stable, ~60 fps compositor on a GTX 1650 |
+| GPU (real Vulkan GPU) | ✅ Stable; system UI ~10–40 fps on an RTX 4070 with Resizable BAR |
 | GPU (llvmpipe / WSL2) | ⚠️ Works, CPU-rendered and slow |
 | System UI rendering (boot logo, dialogs, controller screen) | ✅ Renders |
 | Audio | ✅ Through ALSA (PulseAudio/PipeWire) |
@@ -193,6 +193,9 @@ touchpad click.
 |---|---|
 | `RPCSX_LOG_LEVEL` | Kernel log level: `fatal`, `error`, `todo`, `success`, `warning`, `notice` (default) or `trace`. Lower levels run noticeably smoother; `trace` also prints symbolized backtraces. |
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
+| `RPCSX_GPU_REBAR` | `0` keeps GPU-visible guest buffers in system RAM even when Resizable BAR exposes CPU-mappable VRAM (default: use VRAM when available). |
+| `RPCSX_GPU_SYNC_AT_EOP` | `0` waits for the GPU after every image write-back instead of only at `EVENT_WRITE_EOP`/`RELEASE_MEM`. |
+| `RPCSX_GPU_DELAYED_FLUSH` | `1` writes image buffers back to guest memory lazily. Off by default: other processes' GPU caches miss the pending write-back and render stale data. |
 | `RPCSX_MBUS_PAD` | Controller-connected event sent on `/dev/mbus` at boot, as `system:subsystem[:deviceId]` (default `0:0:1000`), or `off` to send none. |
 
 ## Debugging tools
@@ -202,6 +205,14 @@ touchpad click.
 | `RPCSX_TRACE_PM4=1` | Print every PM4 packet processed by the graphics pipes. |
 | `RPCSX_DEBUG_GPU_RANGES=1` | Print the VM slot behind each memory range the GPU validates. |
 | `RPCSX_TRACE_HID=1` | Print every `/dev/hid` ioctl with its first argument words. |
+| `RPCSX_SYSCALL_PROFILE=1` | Every 2 s, report guest threads issuing more than 1000 syscalls/s and their top syscalls (finds guest busy loops). `2` also reports every syscall blocking over 100 ms. |
+| `RPCSX_DEBUG_GPU_WAITS=1` | Every 5 s, list the source lines where the GPU thread waited on the GPU, with count and total time. |
+| `RPCSX_TRACE_UMTX=<addr>` | Log waits on and wakeups of one guest condition variable; `pid:<pid>` logs every one of that process. |
+| `RPCSX_TRACE_GC_EVENTS=1` | Timestamped log of graphics core kevent registrations, emissions and deliveries. |
+| `RPCSX_LEGACY_KEVENT`, `RPCSX_LEGACY_PIPE`, `RPCSX_LEGACY_SOCKET`, `RPCSX_LEGACY_ALSA` | Restore the pre-optimization behaviour of each fix below, for A/B testing. |
+
+Every 300 flips the GPU prints the frame rate and how long it was blocked in
+`glfwPollEvents`, swapchain acquire and present.
 
 The GPU also reports PM4 packets that stall a ring for more than two seconds,
 dumps the command stream around unknown packet types, logs the first use of
@@ -225,6 +236,25 @@ Compared to upstream RPCSX:
 - The keyboard and every connected gamepad are merged into one pad state
   (previously only the first gamepad was read and the keyboard was ignored).
 - Gamepad PS and Share buttons mapped.
+
+**Performance**
+- Removed guest busy loops that kept ~5 host cores at 100% (idle CPU
+  559% → 20%): `kevent` honours `EV_CLEAR`, pipe reads block, reads from
+  network sockets with no host backing wait instead of failing at once,
+  `kevent` blocks in `ppoll()` on host fds, and ALSA writes wait with
+  `snd_pcm_wait()` instead of spinning.
+- The `0x84` graphics core event, which stayed triggered and spun
+  GnmCompositor's event handler, is edge triggered and re-armed every vblank.
+- Image write-backs no longer wait for the GPU at every cache tag release; the
+  wait happens once at `EVENT_WRITE_EOP`/`RELEASE_MEM`, when the guest can
+  observe the result.
+- Flips draw into offscreen present slots and copy to the swapchain in a
+  separate submission, so waiting for the window system no longer stalls the
+  GPU timeline of every process.
+- GPU-visible guest buffers use CPU-mappable VRAM when Resizable BAR is
+  available instead of system RAM, which cut GPU time per draw from ~21 ms
+  (PCIe stalls) to ~2 ms.
+- Fixed pipe writes overwriting earlier unread data.
 
 **Kernel**
 - Fixed a race on thread creation that passed a null host thread handle to
@@ -258,6 +288,11 @@ Compared to upstream RPCSX:
   dies, SceSysCore shuts the system down.
 - **Intermittent SIGBUS** in ShellCore/ShellUI (inside RPCSX's memory mapping
   path) — not caused by `/dev/shm` exhaustion.
+- **Per-draw GPU waits**: every draw and dispatch still submits and waits for
+  the GPU before the next one.
+- Intermittent GPU abort `unexpected pm4 packet type 0` and ShellUI
+  `thread exits with resources held` (seen rarely, not tied to the changes
+  above in A/B runs).
 - **`/dev/devctl`** reads are not implemented; ShellCore polls it in a loop.
 - **Software rendering** (llvmpipe, e.g. under WSL2) can exceed the
   compositor's 2-second GPU timeout while compiling shaders, causing "Hp3d time

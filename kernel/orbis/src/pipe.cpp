@@ -4,17 +4,26 @@
 #include "thread/Thread.hpp"
 #include "uio.hpp"
 #include "utils/Logs.hpp"
+#include <cstdlib>
 #include <span>
 
 static orbis::ErrorCode pipe_read(orbis::File *file, orbis::Uio *uio,
                                   orbis::Thread *thread) {
   auto pipe = static_cast<orbis::Pipe *>(file);
+  std::lock_guard dataLock(pipe->dataMtx);
   while (true) {
     if (pipe->data.empty()) {
-      // pipe->cv.wait(file->mtx);
-      // ORBIS_LOG_ERROR(__FUNCTION__, "wakeup", thread->name.c_str(),
-      // thread->tid, file); continue;
-      return orbis::ErrorCode::WOULDBLOCK;
+      static const bool legacyPipe = std::getenv("RPCSX_LEGACY_PIPE") != nullptr;
+      if (file->noBlock() || legacyPipe) {
+        return orbis::ErrorCode::WOULDBLOCK;
+      }
+
+      // Block until the other end writes. sys_read turns WOULDBLOCK into a
+      // 0-byte read, so returning it here made readers spin at 100% CPU.
+      // Wait in slices so pending guest signals are still delivered.
+      orbis::scoped_unblock unblock;
+      pipe->cv.wait(pipe->dataMtx, 10'000);
+      continue;
     }
 
     for (auto vec : std::span(uio->iov, uio->iovcnt)) {
@@ -58,15 +67,19 @@ static orbis::ErrorCode pipe_write(orbis::File *file, orbis::Uio *uio,
   ORBIS_LOG_ERROR(__FUNCTION__, thread->name.c_str(), thread->tid, file);
 
   std::size_t cnt = 0;
-  for (auto vec : std::span(uio->iov, uio->iovcnt)) {
-    auto offset = pipe->data.size();
-    pipe->data.resize(offset + vec.len);
-    ORBIS_RET_ON_ERROR(orbis::ureadRaw(pipe->data.data(), vec.base, vec.len));
-    cnt += vec.len;
+  {
+    std::lock_guard dataLock(pipe->dataMtx);
+    for (auto vec : std::span(uio->iov, uio->iovcnt)) {
+      auto offset = pipe->data.size();
+      pipe->data.resize(offset + vec.len);
+      ORBIS_RET_ON_ERROR(
+          orbis::ureadRaw(pipe->data.data() + offset, vec.base, vec.len));
+      cnt += vec.len;
+    }
   }
 
   pipe->event->emit(orbis::kEvFiltRead);
-  pipe->cv.notify_one(file->mtx);
+  pipe->cv.notify_one(pipe->dataMtx);
   uio->resid -= cnt;
   uio->offset += cnt;
 

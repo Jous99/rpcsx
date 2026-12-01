@@ -376,6 +376,10 @@ bool ComputePipe::dispatchIndirect(Ring &ring) {
 }
 
 bool ComputePipe::releaseMem(Ring &ring) {
+  // The guest learns the work is done from this packet; make pending image
+  // write-backs visible in its memory first.
+  device->caches[ring.vmId].waitDeferredFlushes();
+
   auto eventCntl = ring.rptr[1];
   auto dataCntl = ring.rptr[2];
   auto addressLo = ring.rptr[3] & ~3;
@@ -1053,6 +1057,10 @@ bool GraphicsPipe::clearState(Ring &ring) {
 bool GraphicsPipe::contextControl(Ring &ring) { return true; }
 bool GraphicsPipe::acquireMem(Ring &ring) { return true; }
 bool GraphicsPipe::releaseMem(Ring &ring) {
+  // The guest learns the work is done from this packet; make pending image
+  // write-backs visible in its memory first.
+  device->caches[ring.vmId].waitDeferredFlushes();
+
   auto eventCntl = ring.rptr[1];
   auto dataCntl = ring.rptr[2];
   auto addressLo = ring.rptr[3] & ~3;
@@ -1452,6 +1460,10 @@ bool GraphicsPipe::eventWrite(Ring &ring) {
 }
 
 bool GraphicsPipe::eventWriteEop(Ring &ring) {
+  // The guest learns the work is done from this packet; make pending image
+  // write-backs visible in its memory first.
+  device->caches[ring.vmId].waitDeferredFlushes();
+
   auto eventCntl = ring.rptr[1];
   auto addressLo = ring.rptr[2];
   auto dataCntl = ring.rptr[3];

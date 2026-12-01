@@ -4,9 +4,15 @@
 
 #include "thread/Process.hpp"
 #include "utils/Logs.hpp"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
 #include <chrono>
+#include <thread>
+#include <vector>
 #include <list>
 #include <span>
+#include <poll.h>
 #include <sys/select.h>
 
 orbis::SysResult orbis::sys_kqueue(Thread *thread) {
@@ -230,6 +236,14 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
                            change.flags, change.fflags, change.data,
                            change.udata);
         }
+        if (traceGcEvents() && change.filter == kEvFiltGraphicsCore) {
+          std::fprintf(stderr,
+                       "[gcev] %.3f change pid %d fd %d ident %#llx flags %#x "
+                       "queue %p\n",
+                       gcEventNowMs(), int(thread->tproc->pid), fd,
+                       (unsigned long long)change.ident, change.flags,
+                       static_cast<void *>(kq.get()));
+        }
         if (auto result = keventChange(kq.get(), change, thread);
             result.value() != 0) {
           return result;
@@ -272,8 +286,14 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
 
   ErrorCode errorCode{};
 
+  // Host fds (sockets, pipes) a note waits on. They have no wakeup path into
+  // kq->cv, so instead of spinning on them we block in ppoll() for a short
+  // slice and re-check the queue afterwards.
+  std::vector<::pollfd> hostPollFds;
+
   while (true) {
     bool canSleep = true;
+    hostPollFds.clear();
 
     {
       std::lock_guard lock(kq->mtx);
@@ -296,6 +316,7 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
                     note.triggered = true;
                   } else {
                     canSleep = false;
+                    hostPollFds.push_back(::pollfd{note.file->hostFd, POLLIN, 0});
                   }
                 }
               } else if (note.event.filter == kEvFiltWrite) {
@@ -304,6 +325,7 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
                     note.triggered = true;
                   } else {
                     canSleep = false;
+                    hostPollFds.push_back(::pollfd{note.file->hostFd, POLLOUT, 0});
                   }
                 }
               }
@@ -312,10 +334,23 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
             if (note.enabled && note.triggered) {
               result.push_back(note.event);
 
-              if (note.event.filter == kEvFiltDisplay) {
-                note.triggered = false;
-              } else if (note.event.filter == kEvFiltGraphicsCore &&
-                         note.event.ident != 0x84) {
+              // Display and graphics core events are edge triggered. So is
+              // any note registered with EV_CLEAR (as in FreeBSD): without
+              // this, user events and the 0x84 clock event stayed triggered
+              // and every kevent() returned at once, spinning their waiters.
+              // RPCSX_LEGACY_KEVENT=1 restores the old behaviour (0x84 and
+              // EV_CLEAR notes stay triggered) for A/B testing.
+              static const bool legacyKevent =
+                  std::getenv("RPCSX_LEGACY_KEVENT") != nullptr;
+              if (legacyKevent) {
+                if (note.event.filter == kEvFiltDisplay ||
+                    (note.event.filter == kEvFiltGraphicsCore &&
+                     note.event.ident != 0x84)) {
+                  note.triggered = false;
+                }
+              } else if (note.event.filter == kEvFiltDisplay ||
+                         note.event.filter == kEvFiltGraphicsCore ||
+                         (note.event.flags & kEvClear)) {
                 note.triggered = false;
               }
 
@@ -352,6 +387,47 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
       break;
     }
 
+    // Wait on host fds for at most this long, so events posted through kq->cv
+    // meanwhile are still picked up quickly.
+    constexpr auto kHostPollSlice = std::chrono::milliseconds(1);
+    auto pollHostFds = [&](std::chrono::nanoseconds wait) {
+      ::timespec ts{
+          .tv_sec = static_cast<time_t>(wait.count() / 1'000'000'000),
+          .tv_nsec = static_cast<long>(wait.count() % 1'000'000'000),
+      };
+      orbis::scoped_unblock unblock;
+      ::ppoll(hostPollFds.data(), hostPollFds.size(), &ts, nullptr);
+    };
+
+    static const bool legacyKeventPoll =
+        std::getenv("RPCSX_LEGACY_KEVENT") != nullptr;
+    if (!canSleep && legacyKeventPoll) {
+      if (timeoutPoint != clock::time_point::max()) {
+        if (clock::now() >= timeoutPoint) {
+          errorCode = ErrorCode::TIMEDOUT;
+          break;
+        }
+      } else {
+        std::this_thread::sleep_for(std::chrono::microseconds(30));
+      }
+      continue;
+    }
+
+    if (!canSleep) {
+      auto wait = std::chrono::nanoseconds(kHostPollSlice);
+      if (timeoutPoint != clock::time_point::max()) {
+        auto now = clock::now();
+        if (now >= timeoutPoint) {
+          errorCode = ErrorCode::TIMEDOUT;
+          break;
+        }
+        wait = std::min(wait, std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                  timeoutPoint - now));
+      }
+      pollHostFds(wait);
+      continue;
+    }
+
     if (timeoutPoint != clock::time_point::max()) {
       std::lock_guard lock(kq->mtx);
       auto now = clock::now();
@@ -363,22 +439,16 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
 
       auto waitTimeout = std::chrono::duration_cast<std::chrono::microseconds>(
           timeoutPoint - now);
-      if (canSleep) {
-        if (waitTimeout.count() > 1000) {
-          orbis::scoped_unblock unblock;
-          kq->cv.wait(kq->mtx, waitTimeout.count());
-        } else {
-          kq->cv.wait(kq->mtx, waitTimeout.count());
-        }
+      if (waitTimeout.count() > 1000) {
+        orbis::scoped_unblock unblock;
+        kq->cv.wait(kq->mtx, waitTimeout.count());
+      } else {
+        kq->cv.wait(kq->mtx, waitTimeout.count());
       }
     } else {
-      if (canSleep) {
-        std::lock_guard lock(kq->mtx);
-        orbis::scoped_unblock unblock;
-        kq->cv.wait(kq->mtx);
-      } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(30));
-      }
+      std::lock_guard lock(kq->mtx);
+      orbis::scoped_unblock unblock;
+      kq->cv.wait(kq->mtx);
     }
   }
 
@@ -394,6 +464,32 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
   //     evt.udata
   //   );
   // }
+
+  static const bool profileKevent =
+      std::getenv("RPCSX_SYSCALL_PROFILE") != nullptr;
+  if (profileKevent) {
+    thread_local std::uint64_t calls = 0;
+    if (++calls % 200000 == 0) {
+      timespec ts{};
+      if (timeout != nullptr) {
+        uread(ts, timeout);
+      }
+      ORBIS_LOG_ERROR("kevent sample", fd, nchanges, nevents,
+                      timeout != nullptr, ts.sec, ts.nsec, result.size(),
+                      result.empty() ? 0 : result[0].ident,
+                      result.empty() ? 0 : result[0].filter);
+    }
+  }
+
+  if (traceGcEvents()) {
+    for (auto &event : result) {
+      if (event.filter == kEvFiltGraphicsCore) {
+        std::fprintf(stderr, "[gcev] %.3f return pid %d fd %d ident %#llx\n",
+                     gcEventNowMs(), int(thread->tproc->pid), fd,
+                     (unsigned long long)event.ident);
+      }
+    }
+  }
 
   ORBIS_RET_ON_ERROR(
       uwriteRaw(eventlist, result.data(), result.size() * sizeof(KEvent)));

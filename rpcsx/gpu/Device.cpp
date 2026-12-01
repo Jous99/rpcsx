@@ -52,6 +52,15 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugUtilsMessageCallback(
   return VK_FALSE;
 }
 
+// Time the GPU thread spends blocked in window-system calls, reported with the
+// periodic flip line (the same thread processes every command ring).
+static double gPollMs = 0, gAcquireMs = 0, gPresentMs = 0;
+static double msSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
 enum class DisplayEvent : std::uint16_t {
   Flip = 6,
   VBlank = 7,
@@ -382,6 +391,19 @@ void Device::start() {
             }
             return {};
           });
+
+      // GnmCompositor's event handler uses the 0x84 "clock set" graphics
+      // event as its tick. It used to stay triggered forever (spinning the
+      // handler at ~200k kevent calls/s); it is now edge triggered, so
+      // re-arm it once per vblank instead.
+      orbis::g_context->deviceEventEmitter->emit(
+          orbis::kEvFiltGraphicsCore,
+          [](orbis::KNote *note) -> std::optional<orbis::intptr_t> {
+            if (note->event.ident == 0x84) {
+              return note->event.data;
+            }
+            return {};
+          });
     }
   });
 
@@ -391,7 +413,11 @@ void Device::start() {
   glfwShowWindow(window);
 
   while (true) {
-    glfwPollEvents();
+    {
+      auto pollStart = std::chrono::steady_clock::now();
+      glfwPollEvents();
+      gPollMs += msSince(pollStart);
+    }
 
     // Start every frame from a neutral pad, then merge the keyboard and every
     // connected gamepad into it, so any of them can drive the system UI.
@@ -875,35 +901,63 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
 
   // std::printf("displaying buffer %lx\n", buffer.address);
 
+  // The guest frame is drawn into an offscreen "present slot" on the
+  // scheduler timeline, then copied to the swapchain image by a separate
+  // submission that waits for the swapchain acquire. Drawing straight into the
+  // swapchain image and joining the acquire semaphore into the scheduler
+  // timeline made every later GPU submission (all processes, every draw) wait
+  // for the window system to hand back an image, ~20 ms each time.
+  auto &slot = acquirePresentSlot(vk::context->swapchainExtent);
+
   auto cacheTag = getCacheTag(process.vmId, scheduler);
   auto &sched = cacheTag.getScheduler();
 
-  transitionImageLayout(sched.getCommandBuffer(), swapchainImage,
+  VkImageSubresourceRange colorRange{
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+  };
+
+  transitionImageLayout(sched.getCommandBuffer(), slot.image.getHandle(),
                         VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        {
-                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                            .levelCount = 1,
-                            .layerCount = 1,
-                        });
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colorRange);
 
   amdgpu::flip(
       cacheTag, vk::context->swapchainExtent, buffer.address,
-      swapchainImageView, {bufferAttr.width, bufferAttr.height}, flipType,
+      slot.view.getHandle(), {bufferAttr.width, bufferAttr.height}, flipType,
       getDefaultTileModes()[bufferAttr.tilingMode != 0 ? 10 : 8], dfmt, nfmt);
 
-  transitionImageLayout(sched.getCommandBuffer(), swapchainImage,
+  transitionImageLayout(sched.getCommandBuffer(), slot.image.getHandle(),
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        {
-                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                            .levelCount = 1,
-                            .layerCount = 1,
-                        });
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colorRange);
 
   sched.submit();
+  auto drawnValue = sched.getLastSubmitValue();
 
-  auto submitCompleteTask = scheduler.createExternalSubmit();
+  // Copy the slot to the swapchain image once it has been acquired.
+  VK_VERIFY(vkResetCommandBuffer(slot.commandBuffer, 0));
+  VkCommandBufferBeginInfo beginInfo{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  VK_VERIFY(vkBeginCommandBuffer(slot.commandBuffer, &beginInfo));
+  transitionImageLayout(slot.commandBuffer, swapchainImage,
+                        VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colorRange);
+  VkImageCopy region{
+      .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                         .layerCount = 1},
+      .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                         .layerCount = 1},
+      .extent = {slot.extent.width, slot.extent.height, 1},
+  };
+  vkCmdCopyImage(slot.commandBuffer, slot.image.getHandle(),
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  transitionImageLayout(slot.commandBuffer, swapchainImage,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, colorRange);
+  VK_VERIFY(vkEndCommandBuffer(slot.commandBuffer));
 
   {
     VkSemaphoreSubmitInfo waitSemSubmitInfos[] = {
@@ -911,43 +965,46 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = vk::context->presentCompleteSemaphore,
             .value = 1,
-            .stageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         },
         {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = scheduler.getSemaphoreHandle(),
-            .value = submitCompleteTask - 1,
-            .stageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .semaphore = sched.getSemaphoreHandle(),
+            .value = drawnValue,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         },
     };
 
-    VkSemaphoreSubmitInfo signalSemSubmitInfos[] = {
-        {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = vk::context->renderCompleteSemaphore,
-            .value = 1,
-            .stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = scheduler.getSemaphoreHandle(),
-            .value = submitCompleteTask,
-            .stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-        },
+    VkSemaphoreSubmitInfo signalSemSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = vk::context->renderCompleteSemaphore,
+        .value = 1,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+
+    VkCommandBufferSubmitInfo commandBufferInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = slot.commandBuffer,
     };
 
     VkSubmitInfo2 submitInfo{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount = 2,
         .pWaitSemaphoreInfos = waitSemSubmitInfos,
-        .signalSemaphoreInfoCount = 2,
-        .pSignalSemaphoreInfos = signalSemSubmitInfos,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &commandBufferInfo,
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos = &signalSemSubmitInfo,
     };
 
+    VK_VERIFY(vkResetFences(vk::context->device, 1, &slot.fence));
     std::lock_guard queueLock(getQueueSubmitMutex());
-    vkQueueSubmit2(vk::context->presentQueue, 1, &submitInfo, VK_NULL_HANDLE);
+    VK_VERIFY(
+        vkQueueSubmit2(vk::context->presentQueue, 1, &submitInfo, slot.fence));
+    slot.inFlight = true;
   }
 
+  // The guest buffer may be reused once it has been drawn into the slot.
   scheduler.then([=, this, vmId = process.vmId,
                   cacheTag = std::move(cacheTag)] {
     flipBuffer[vmId] = bufferIndex;
@@ -962,6 +1019,64 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
   });
 
   return true;
+}
+
+Device::PresentSlot &Device::acquirePresentSlot(VkExtent2D extent) {
+  if (presentCommandPool == VK_NULL_HANDLE) {
+    VkCommandPoolCreateInfo poolInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = vk::context->presentQueueFamily,
+    };
+    VK_VERIFY(vkCreateCommandPool(vk::context->device, &poolInfo,
+                                  vk::context->allocator,
+                                  &presentCommandPool));
+  }
+
+  auto &slot = presentSlots[nextPresentSlot];
+  nextPresentSlot = (nextPresentSlot + 1) % std::size(presentSlots);
+
+  if (slot.commandBuffer == VK_NULL_HANDLE) {
+    VkCommandBufferAllocateInfo allocInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = presentCommandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VK_VERIFY(vkAllocateCommandBuffers(vk::context->device, &allocInfo,
+                                       &slot.commandBuffer));
+    VkFenceCreateInfo fenceInfo{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK_VERIFY(vkCreateFence(vk::context->device, &fenceInfo,
+                            vk::context->allocator, &slot.fence));
+  }
+
+  // The copy that last read this slot must be done before it is redrawn.
+  if (slot.inFlight) {
+    VK_VERIFY(vkWaitForFences(vk::context->device, 1, &slot.fence, VK_TRUE,
+                              UINT64_MAX));
+    slot.inFlight = false;
+  }
+
+  if (slot.extent.width != extent.width ||
+      slot.extent.height != extent.height) {
+    slot.view = {};
+    slot.image = vk::Image::Allocate(
+        vk::getDeviceLocalMemory(), VK_IMAGE_TYPE_2D,
+        {extent.width, extent.height, 1}, 1, 1,
+        vk::context->swapchainColorFormat, VK_SAMPLE_COUNT_1_BIT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    slot.view = vk::ImageView(VK_IMAGE_VIEW_TYPE_2D, slot.image.getHandle(),
+                              vk::context->swapchainColorFormat, {},
+                              {
+                                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .levelCount = 1,
+                                  .layerCount = 1,
+                              });
+    slot.extent = extent;
+  }
+
+  return slot;
 }
 
 void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
@@ -1014,9 +1129,11 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
 
   if (!isImageAcquired) {
     while (true) {
+      auto acquireStart = std::chrono::steady_clock::now();
       auto acquireNextImageResult = vkAcquireNextImageKHR(
           vk::context->device, vk::context->swapchain, UINT64_MAX,
           vk::context->presentCompleteSemaphore, VK_NULL_HANDLE, &imageIndex);
+      gAcquireMs += msSince(acquireStart);
       if (acquireNextImageResult == VK_ERROR_OUT_OF_DATE_KHR) {
         recreateSwapchain();
         continue;
@@ -1036,10 +1153,22 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
   {
     // Debug aid: show that frames reach the host window at all.
     static std::uint64_t flipCalls = 0;
+    static auto lastReport = std::chrono::steady_clock::now();
+    static std::uint64_t lastReportFlips = 0;
     ++flipCalls;
     if (flipCalls <= 5 || flipCalls % 300 == 0) {
-      std::println(stderr, "flip #{}: pid {} buffer {} presented {}", flipCalls,
-                   pid, bufferIndex, flipComplete);
+      auto now = std::chrono::steady_clock::now();
+      double seconds = std::chrono::duration<double>(now - lastReport).count();
+      double fps = seconds > 0 ? (flipCalls - lastReportFlips) / seconds : 0;
+      lastReport = now;
+      lastReportFlips = flipCalls;
+      std::println(stderr,
+                   "flip #{}: pid {} buffer {} presented {} ({:.1f} fps; "
+                   "blocked ms: poll {:.0f} acquire {:.0f} present {:.0f} "
+                   "over {:.0f})",
+                   flipCalls, pid, bufferIndex, flipComplete, fps, gPollMs,
+                   gAcquireMs, gPresentMs, seconds * 1000);
+      gPollMs = gAcquireMs = gPresentMs = 0;
     }
   }
 
@@ -1071,8 +1200,10 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
   VkResult vkQueuePresentResult;
   {
     std::lock_guard queueLock(getQueueSubmitMutex());
+    auto presentStart = std::chrono::steady_clock::now();
     vkQueuePresentResult =
         vkQueuePresentKHR(vk::context->presentQueue, &presentInfo);
+    gPresentMs += msSince(presentStart);
   }
 
   if (vkQueuePresentResult == VK_ERROR_OUT_OF_DATE_KHR ||

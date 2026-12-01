@@ -129,6 +129,22 @@ struct Device : rx::RcBase, DeviceContext {
   bool processPipes();
   bool flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
             VkImage swapchainImage, VkImageView swapchainImageView);
+
+  // Offscreen images the guest frame is drawn into before being copied to
+  // the swapchain (see flip). Several rotate so a new frame can be drawn
+  // while the previous copy still waits for the window system.
+  struct PresentSlot {
+    vk::Image image;
+    vk::ImageView view;
+    VkExtent2D extent{};
+    VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool inFlight = false;
+  };
+  PresentSlot presentSlots[3];
+  unsigned nextPresentSlot = 0;
+  VkCommandPool presentCommandPool = VK_NULL_HANDLE;
+  PresentSlot &acquirePresentSlot(VkExtent2D extent);
   void flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg);
   void waitForIdle();
   void mapMemory(std::uint32_t pid, std::uint64_t address, std::uint64_t size,

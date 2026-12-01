@@ -651,7 +651,20 @@ orbis::ErrorCode socket_recvfrom(orbis::File *file, void *buf,
   auto socket = static_cast<SocketFile *>(file);
 
   if (socket->hostFd < 0) {
-    return orbis::ErrorCode::CONNREFUSED;
+    // Network sockets have no host backing yet, so nothing ever arrives.
+    // Answering at once made polling loops (e.g. ShellCore's device
+    // discovery) spin at 100% CPU; behave like a receive timeout instead.
+    constexpr orbis::sint kMsgDontWait = 0x80;
+    static const bool legacySocket =
+        std::getenv("RPCSX_LEGACY_SOCKET") != nullptr;
+    if (legacySocket) {
+      return orbis::ErrorCode::CONNREFUSED;
+    }
+    if (!file->noBlock() && (flags & kMsgDontWait) == 0) {
+      orbis::scoped_unblock unblock;
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    return orbis::ErrorCode::AGAIN;
   }
 
   if (socket->dom == 1 && socket->type == 1 && socket->prot == 0) {

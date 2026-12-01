@@ -28,7 +28,8 @@ struct PadState {
 
 static orbis::ErrorCode hid_ioctl(orbis::File *file, std::uint64_t request,
                                   void *argp, orbis::Thread *thread) {
-  if (std::getenv("RPCSX_TRACE_HID")) {
+  static const bool traceHid = std::getenv("RPCSX_TRACE_HID") != nullptr;
+  if (traceHid) {
     auto words = static_cast<std::uint32_t *>(argp);
     std::size_t size = (request >> 16) & 0x1fff;
     ORBIS_LOG_ERROR("hid trace", request, size, size > 0 ? words[0] : 0,

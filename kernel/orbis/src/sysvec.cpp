@@ -4,9 +4,114 @@
 #include "thread/Process.hpp"
 #include "thread/Thread.hpp"
 #include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 enum { PSL_C = 0x1 };
+
+namespace {
+// RPCSX_SYSCALL_PROFILE=1: every 2 seconds, report guest threads issuing more
+// than 1000 syscalls per second, with their most frequent syscalls. Used to
+// find guest busy loops caused by syscalls that return too early.
+struct SyscallProfile {
+  struct Entry {
+    std::uint64_t count = 0;
+    std::uint64_t errors = 0;
+    std::uint64_t lastArg0 = 0;
+    int lastError = 0;
+  };
+  std::unordered_map<int, Entry> entries;
+  std::uint64_t total = 0;
+  std::chrono::steady_clock::time_point windowStart =
+      std::chrono::steady_clock::now();
+};
+
+bool syscallProfileEnabled() {
+  static const bool enabled = std::getenv("RPCSX_SYSCALL_PROFILE") != nullptr;
+  return enabled;
+}
+
+// RPCSX_SYSCALL_PROFILE=2 also reports every syscall that blocks > 100 ms, to
+// find what a stalled guest thread is waiting for.
+bool slowSyscallReportEnabled() {
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_SYSCALL_PROFILE");
+    return value != nullptr && value[0] == '2';
+  }();
+  return enabled;
+}
+
+void reportSlowSyscall(orbis::Thread *thread, int num, const std::uint64_t *args,
+                       std::chrono::steady_clock::duration took) {
+  auto ms = std::chrono::duration<double, std::milli>(took).count();
+  if (ms < 100) {
+    return;
+  }
+  char line[256];
+  int len = std::snprintf(
+      line, sizeof(line),
+      "[slowsys] pid %d tid %d %s: sys %d took %.0f ms args %#llx %#llx %#llx\n",
+      int(thread->tproc->pid), int(thread->tid), thread->name.c_str(), num, ms,
+      (unsigned long long)args[0], (unsigned long long)args[1],
+      (unsigned long long)args[2]);
+  ::write(2, line, len);
+}
+
+void syscallProfileRecord(orbis::Thread *thread, int num, std::uint64_t arg0,
+                          int error) {
+  thread_local SyscallProfile profile;
+  auto &entry = profile.entries[num];
+  ++entry.count;
+  ++profile.total;
+  entry.lastArg0 = arg0;
+  entry.lastError = error;
+  if (error != 0) {
+    ++entry.errors;
+  }
+
+  if ((profile.total & 0x3ff) != 0) {
+    return;
+  }
+
+  auto now = std::chrono::steady_clock::now();
+  auto elapsed = now - profile.windowStart;
+  if (elapsed < std::chrono::seconds(2)) {
+    return;
+  }
+
+  double seconds = std::chrono::duration<double>(elapsed).count();
+  if (profile.total / seconds > 1000) {
+    std::vector<std::pair<int, SyscallProfile::Entry>> sorted(
+        profile.entries.begin(), profile.entries.end());
+    std::sort(sorted.begin(), sorted.end(), [](auto &a, auto &b) {
+      return a.second.count > b.second.count;
+    });
+    char line[512];
+    int len = std::snprintf(line, sizeof(line), "[sysprof] pid %d tid %d %s: %.0f/s",
+                            int(thread->tproc->pid), int(thread->tid),
+                            thread->name.c_str(), profile.total / seconds);
+    for (std::size_t i = 0; i < sorted.size() && i < 4 && len < 400; ++i) {
+      auto &[sysNum, e] = sorted[i];
+      len += std::snprintf(line + len, sizeof(line) - len,
+                           " | sys %d x%.0f/s err %llu%% arg0 %#llx e%d", sysNum,
+                           e.count / seconds,
+                           (unsigned long long)(e.errors * 100 / e.count),
+                           (unsigned long long)e.lastArg0, e.lastError);
+    }
+    line[len++] = '\n';
+    ::write(2, line, len);
+  }
+
+  profile.entries.clear();
+  profile.total = 0;
+  profile.windowStart = now;
+}
+} // namespace
 
 void orbis::syscall_entry(Thread *thread) {
   uint64_t regstbl[] = {
@@ -65,9 +170,14 @@ void orbis::syscall_entry(Thread *thread) {
         thread->tproc->onSysEnter(thread, syscall_num, args, sysent.narg);
       }
 
+      auto callStart = std::chrono::steady_clock::now();
       auto result = sysent.call(thread, args);
 
       thread = orbis::g_currentThread;
+      if (slowSyscallReportEnabled()) {
+        reportSlowSyscall(thread, syscall_num, args,
+                          std::chrono::steady_clock::now() - callStart);
+      }
 
       if (thread->tproc->onSysExit != nullptr) {
         thread->tproc->onSysExit(thread, syscall_num, args, sysent.narg,
@@ -76,6 +186,10 @@ void orbis::syscall_entry(Thread *thread) {
 
       error = result.value();
     }
+  }
+
+  if (syscallProfileEnabled()) {
+    syscallProfileRecord(thread, syscall_num, regsptr[0], error);
   }
 
   auto rflags = readRegister(thread->context, RegisterId::rflags);
