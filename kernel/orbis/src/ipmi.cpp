@@ -12,6 +12,13 @@
 #include <span>
 #include <sys/mman.h>
 
+// RPCSX_TRACE_IPMI_EVF=1: log IPMI client event flag sets and successful
+// polls (how servers such as SceNetCtl signal callbacks to their clients).
+static bool ipmiTraceEvfEnabled() {
+  static const bool enabled = std::getenv("RPCSX_TRACE_IPMI_EVF") != nullptr;
+  return enabled;
+}
+
 orbis::ErrorCode orbis::ipmiCreateClient(Process *proc, void *clientImpl,
                                          const char *name,
                                          const IpmiCreateClientConfig &config,
@@ -1382,13 +1389,25 @@ orbis::SysResult orbis::sysIpmiClientPollEventFlag(Thread *thread,
     return ErrorCode::INVAL;
   }
 
-  uint64_t patternSet;
-  ORBIS_RET_ON_ERROR(uread(patternSet, _params.pPatternSet));
+  // The pattern to test is the one passed in the parameters. pPatternSet is
+  // only the output: libSceNetCtl's sceNetCtlCheckCallback leaves it
+  // uninitialized, and polling with that garbage as the pattern (mode
+  // OR|CLEAR) consumed bits meant for other events, so callbacks such as
+  // "disconnect finished" were never delivered.
   auto &evf = client->eventFlags[_params.index];
-  auto waitResult = evf.tryWait(thread, _params.mode, patternSet);
+  auto waitResult = evf.tryWait(thread, _params.mode, _params.patternSet);
 
-  ORBIS_RET_ON_ERROR(uread(patternSet, _params.pPatternSet));
-  ORBIS_RET_ON_ERROR(uwrite(_params.pPatternSet, thread->evfResultPattern));
+  if (ipmiTraceEvfEnabled() && waitResult == ErrorCode{}) {
+    std::fprintf(stderr,
+                 "[ipmi-evf] poll pid %d client '%s' idx %u pattern %#lx -> "
+                 "%#lx\n",
+                 int(thread->tproc->pid), client->name.c_str(), _params.index,
+                 _params.patternSet, thread->evfResultPattern);
+  }
+
+  if (waitResult == ErrorCode{} && _params.pPatternSet != nullptr) {
+    ORBIS_RET_ON_ERROR(uwrite(_params.pPatternSet, thread->evfResultPattern));
+  }
   ORBIS_RET_ON_ERROR(uwrite(result, 0u));
   return SysResult::notAnError(waitResult);
 }
@@ -1425,6 +1444,12 @@ orbis::SysResult orbis::sysIpmiSessionSetEventFlag(Thread *thread,
 
   if (client->eventFlags.size() <= _params.index) {
     return ErrorCode::INVAL;
+  }
+
+  if (ipmiTraceEvfEnabled()) {
+    std::fprintf(stderr, "[ipmi-evf] set pid %d -> client '%s' idx %u |= %#lx\n",
+                 int(thread->tproc->pid), client->name.c_str(), _params.index,
+                 _params.patternSet);
   }
 
   auto &evf = client->eventFlags[_params.index];

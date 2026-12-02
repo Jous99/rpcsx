@@ -213,6 +213,7 @@ touchpad click.
 | `RPCSX_SYSCALL_PROFILE=1` | Every 2 s, report guest threads issuing more than 1000 syscalls/s and their top syscalls (finds guest busy loops). `2` also reports every syscall blocking over 100 ms. |
 | `RPCSX_DEBUG_GPU_WAITS=1` | Every 5 s, list the source lines where the GPU thread waited on the GPU, with count and total time, and the tiling/detiling traffic. |
 | `RPCSX_TRACE_UMTX=<addr>` | Log waits on and wakeups of one guest condition variable; `pid:<pid>` logs every one of that process. |
+| `RPCSX_TRACE_IPMI_EVF=1` | Log IPMI client event flag sets and successful polls (how SceNetCtl and other servers signal callbacks to their clients). |
 | `RPCSX_TRACE_THREAD=<text>` | Log every syscall (number, arguments, result) of guest threads whose name contains `<text>`; `RPCSX_TRACE_THREAD_SKIP=<n,n,...>` leaves out noisy syscall numbers. Console writes from those threads also print a guest backtrace. |
 | `RPCSX_TRACE_GC_EVENTS=1` | Timestamped log of graphics core kevent registrations, emissions and deliveries. |
 | `RPCSX_LEGACY_KEVENT`, `RPCSX_LEGACY_PIPE`, `RPCSX_LEGACY_SOCKET`, `RPCSX_LEGACY_ALSA` | Restore the pre-optimization behaviour of each fix below, for A/B testing. |
@@ -276,8 +277,13 @@ Compared to upstream RPCSX:
 - Network event callbacks (`netcontrol` 0x20000003 / 0x10000002): event
   sockets get an event emitter and become readable when events are pending.
   Interface up/down (`SIOCSIFFLAGS`) is confirmed with the events SceNetCtl
-  waits for (0x20000000 / 0x40000000), and the missing link is reported
-  (0x8) — SceNetCtl was stuck since boot waiting for those confirmations.
+  waits for (0x20000000 / 0x40000000), and the missing link is reported as
+  an Ethernet link change (0x1) on `eth0` — SceNetCtl was stuck since boot
+  waiting for those confirmations.
+- IPMI `PollEventFlag` tests the pattern passed by the caller. It used the
+  output variable as the pattern (garbage in `sceNetCtlCheckCallback`) and,
+  with OR|CLEAR, consumed other events' bits, so ShellUI never got NetCtl
+  callbacks and the initial setup's network check never finished.
 - `SIOCGIFFLAGS` and the Ethernet link mode query report "up, no link"
   instead of leaving the guest's buffers untouched.
 - `kevent` timeouts below 1 ms are rounded up, like FreeBSD's tick.
@@ -323,9 +329,6 @@ Compared to upstream RPCSX:
 - Intermittent GPU abort `unexpected pm4 packet type 0` and ShellUI
   `thread exits with resources held` (seen rarely, not tied to the changes
   above in A/B runs).
-- The initial setup's network check still does not finish: SceNetCtl now
-  handles the request but only resets the interface; the ShellUI↔SceNetCtl
-  IPC protocol needs more work.
 - **`/dev/devctl`** reads are not implemented; ShellCore polls it in a loop.
 - **Software rendering** (llvmpipe, e.g. under WSL2) can exceed the
   compositor's 2-second GPU timeout while compiling shaders, causing "Hp3d time
