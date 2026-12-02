@@ -91,7 +91,25 @@ void traceThreadSyscall(orbis::Thread *thread, int num,
       (unsigned long long)thread->retval[0]);
   ::write(2, line, len);
   // Console writes (printf) from a traced thread: show who printed.
-  if (num == 4 && args[0] == 1) {
+  // RPCSX_TRACE_THREAD_BT=<n,n,...>: also show a backtrace for these
+  // syscall numbers.
+  static const std::vector<int> backtraceFor = [] {
+    std::vector<int> result;
+    if (auto value = std::getenv("RPCSX_TRACE_THREAD_BT")) {
+      for (char *p = value; *p != '\0';) {
+        char *end = nullptr;
+        result.push_back(int(std::strtol(p, &end, 10)));
+        if (end == p) {
+          break;
+        }
+        p = *end == ',' ? end + 1 : end;
+      }
+    }
+    return result;
+  }();
+  if ((num == 4 && args[0] == 1) ||
+      std::find(backtraceFor.begin(), backtraceFor.end(), num) !=
+          backtraceFor.end()) {
     thread->where();
   }
 }

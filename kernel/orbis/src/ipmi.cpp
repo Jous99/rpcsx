@@ -1,3 +1,8 @@
+#include <string_view>
+#include <string>
+#include <mutex>
+#include <cstdlib>
+#include <cstdio>
 #include "ipmi.hpp"
 #include "KernelContext.hpp"
 #include "thread/Process.hpp"
@@ -385,6 +390,29 @@ orbis::SysResult orbis::sysIpmiSessionRespondSync(Thread *thread,
   }
 
   ORBIS_LOG_ERROR(__FUNCTION__, session->client->name, _params.errorCode);
+
+  // RPCSX_TRACE_IPMI=<server name>: dump that server's sync responses (the
+  // first 64 bytes of each buffer) whenever they differ from the last one.
+  if (auto filter = std::getenv("RPCSX_TRACE_IPMI");
+      filter != nullptr && session->client->name == std::string_view(filter)) {
+    static std::mutex dumpMutex;
+    static std::string lastDump;
+    std::string dump = "err=" + std::to_string(_params.errorCode);
+    for (auto &buffer : buffers) {
+      dump += " |";
+      for (std::size_t i = 0; i < buffer.size() && i < 64; ++i) {
+        char hex[4];
+        std::snprintf(hex, sizeof(hex), "%02x", unsigned(buffer[i]));
+        dump += hex;
+      }
+    }
+    std::lock_guard dumpLock(dumpMutex);
+    if (dump != lastDump) {
+      lastDump = dump;
+      std::fprintf(stderr, "[ipmitrace] %s response: %s\n",
+                   session->client->name.c_str(), dump.c_str());
+    }
+  }
 
   if (_params.errorCode != 0) {
     ORBIS_LOG_ERROR(__FUNCTION__, session->client->name, _params.errorCode);

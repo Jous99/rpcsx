@@ -978,10 +978,16 @@ void GraphicsPipe::processRing(Ring &ring) {
       }
     }
 
-    rx::die("unexpected pm4 packet type {}, ring {}, header {}, rptr {}, wptr "
-            "{}, base {}",
-            type, ring.indirectLevel, header, (void *)ring.rptr,
-            (void *)ring.wptr, ring.base);
+    // A command stream that misparses here is corrupt or misaligned (seen
+    // intermittently on the system UI); aborting killed the whole emulator.
+    // Drop the rest of this ring instead and keep going.
+    std::println(stderr,
+                 "unexpected pm4 packet type {}, ring {}, header {:#x}, rptr {}, "
+                 "wptr {}, base {}: skipping the rest of this ring",
+                 type, ring.indirectLevel, header, (void *)ring.rptr,
+                 (void *)ring.wptr, ring.base);
+    ring.rptr = ring.wptr;
+    return;
   }
 }
 
