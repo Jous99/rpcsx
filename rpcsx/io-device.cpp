@@ -2,6 +2,7 @@
 #include "orbis/KernelAllocator.hpp"
 #include "orbis/SocketAddress.hpp"
 #include "orbis/file.hpp"
+#include "orbis/netevent.hpp"
 #include "orbis/stat.hpp"
 #include "orbis/thread/Process.hpp"
 #include "orbis/thread/Thread.hpp"
@@ -19,6 +20,7 @@
 #include <rx/mem.hpp>
 #include <span>
 #include <string>
+#include <string_view>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -447,9 +449,79 @@ static orbis::ErrorCode host_truncate(orbis::File *file, std::uint64_t len,
   return {};
 }
 
+// Networking is not emulated: report a wired interface that is up but has
+// no link (cable unplugged), consistently, instead of leaving the guest's
+// output buffers untouched (ShellCore's SceNetCtl then read stack garbage as
+// the link state). RPCSX_NET_LINK=up reports a link instead.
+static bool netLinkUp() {
+  static const bool up = [] {
+    auto value = std::getenv("RPCSX_NET_LINK");
+    return value != nullptr && std::string_view(value) == "up";
+  }();
+  return up;
+}
+
 static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
                                      void *argp, orbis::Thread *thread) {
   auto soc = static_cast<SocketFile *>(file);
+
+  switch (request) {
+  case 0xc0206911: { // SIOCGIFFLAGS
+    constexpr std::uint16_t kIffUp = 0x1, kIffBroadcast = 0x2,
+                            kIffRunning = 0x40, kIffMulticast = 0x8000;
+    std::uint16_t flags = kIffUp | kIffBroadcast | kIffMulticast;
+    if (netLinkUp()) {
+      flags |= kIffRunning;
+    }
+    return orbis::uwrite(
+        orbis::ptr<std::uint16_t>(static_cast<std::byte *>(argp) + 16), flags);
+  }
+
+  case 0x80206910: { // SIOCSIFFLAGS
+    // The kernel confirms every interface up/down with a network event;
+    // SceNetCtl waits for it after sceNetConfigUp/DownInterface and never
+    // got past its boot-time interface reset without it. With no cable, an
+    // interface coming up also reports the link as down.
+    constexpr std::uint16_t kIffUp = 0x1;
+    std::uint16_t flags = 0;
+    ORBIS_RET_ON_ERROR(orbis::uread(
+        flags,
+        orbis::ptr<std::uint16_t>(static_cast<std::byte *>(argp) + 16)));
+    std::uint64_t events = (flags & kIffUp) ? orbis::kNetEventInterfaceUp
+                                            : orbis::kNetEventInterfaceDown;
+    if ((flags & kIffUp) && !netLinkUp()) {
+      events |= orbis::kNetEventEtherLinkDown;
+    }
+    ORBIS_LOG_WARNING("socket ioctl: SIOCSIFFLAGS", soc->name, flags, events);
+    orbis::netQueueEvent(int(thread->tproc->pid), events);
+    return {};
+  }
+
+  case 0xc028697b:
+  case 0x8028697b: { // Sony interface control: {ifname[16], cmd, len, buf}
+    struct IfControl {
+      char name[16];
+      std::uint64_t cmd;
+      std::uint64_t len;
+      orbis::ptr<void> buf;
+    };
+    IfControl control;
+    ORBIS_RET_ON_ERROR(
+        orbis::uread(control, orbis::ptr<IfControl>(argp)));
+
+    if (control.cmd == 0x40200001 && control.len >= 4) {
+      // sceNetConfigEtherGetLinkMode: bit 0 = link up.
+      std::uint32_t mode = netLinkUp() ? 1 : 0;
+      ORBIS_LOG_WARNING("socket ioctl: ether link mode", control.name, mode);
+      return orbis::uwrite(orbis::ptr<std::uint32_t>(control.buf), mode);
+    }
+
+    ORBIS_LOG_ERROR("Unhandled socket interface control", control.name,
+                    control.cmd, control.len, soc->name);
+    return {};
+  }
+  }
+
   ORBIS_LOG_FATAL("Unhandled socket ioctl", request, soc->name);
   return {};
 }

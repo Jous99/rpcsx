@@ -123,7 +123,8 @@ static SysResult keventChange(KQueue *kq, KEvent &change, Thread *thread) {
 
         if (auto eventEmitter = fd->event) {
           eventEmitter->subscribe(&*nodeIt);
-          nodeIt->triggered = true;
+          nodeIt->triggered = change.filter != kEvFiltRead ||
+                              fd->readTriggeredOnSubscribe;
           kq->cv.notify_all(kq->mtx);
         } else if (note.file->hostFd < 0) {
           ORBIS_LOG_ERROR("Unimplemented event emitter", change.ident);
@@ -270,6 +271,13 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
     __uint128_t nsec = _timeout.sec;
     nsec *= 1000'000'000;
     nsec += _timeout.nsec;
+
+    // FreeBSD rounds kevent timeouts up to the scheduler tick. Honouring
+    // sub-millisecond timeouts exactly turned ShellCore's SceNetCtl 100 us
+    // polling into ~16k kevent calls per second.
+    if (nsec != 0 && nsec < 1'000'000) {
+      nsec = 1'000'000;
+    }
 
     if (nsec < INT64_MAX) {
       auto now = clock::now();

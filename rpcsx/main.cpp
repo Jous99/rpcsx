@@ -1333,6 +1333,12 @@ int main(int argc, const char *argv[]) {
   // 2 - ?
   orbis::g_context->regMgrInt[0x2110000] = 0;
 
+  // SCE_REGMGR_ENT_KEY_NET_COMMON_net_flag ("connect to the Internet"),
+  // 1 on a real console. Left unset it read as 0, so ShellCore's SceNetCtl
+  // treated networking as disabled, entered its error state (0x8041210d) at
+  // boot, and the initial setup's network check never completed.
+  orbis::g_context->regMgrInt[0x14190600] = 1;
+
   orbis::g_context->regMgrInt[0x20b0000] = 1; // prefer X
   orbis::g_context->regMgrInt[0x2020000] = 1; // region
 

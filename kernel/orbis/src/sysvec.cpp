@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <unistd.h>
+#include <string_view>
 #include <unordered_map>
 #include <vector>
 
@@ -44,6 +45,55 @@ bool slowSyscallReportEnabled() {
     return value != nullptr && value[0] == '2';
   }();
   return enabled;
+}
+
+// RPCSX_TRACE_THREAD=<text>: log every syscall (number, first args, result)
+// of guest threads whose name contains <text>.
+const char *traceThreadFilter() {
+  static const char *filter = std::getenv("RPCSX_TRACE_THREAD");
+  return filter;
+}
+
+void traceThreadSyscall(orbis::Thread *thread, int num,
+                        const std::uint64_t *args, int error) {
+  auto filter = traceThreadFilter();
+  if (filter == nullptr ||
+      std::string_view(thread->name.c_str()).find(filter) ==
+          std::string_view::npos) {
+    return;
+  }
+  // RPCSX_TRACE_THREAD_SKIP=<n,n,...>: syscall numbers not to log.
+  static const std::vector<int> skip = [] {
+    std::vector<int> result;
+    if (auto value = std::getenv("RPCSX_TRACE_THREAD_SKIP")) {
+      for (char *p = value; *p != '\0';) {
+        char *end = nullptr;
+        result.push_back(int(std::strtol(p, &end, 10)));
+        if (end == p) {
+          break;
+        }
+        p = *end == ',' ? end + 1 : end;
+      }
+    }
+    return result;
+  }();
+  if (std::find(skip.begin(), skip.end(), num) != skip.end()) {
+    return;
+  }
+  char line[256];
+  int len = std::snprintf(
+      line, sizeof(line),
+      "[thrtrace] pid %d tid %d %s: sys %d args %#llx %#llx %#llx %#llx -> "
+      "err %d ret %#llx\n",
+      int(thread->tproc->pid), int(thread->tid), thread->name.c_str(), num,
+      (unsigned long long)args[0], (unsigned long long)args[1],
+      (unsigned long long)args[2], (unsigned long long)args[3], error,
+      (unsigned long long)thread->retval[0]);
+  ::write(2, line, len);
+  // Console writes (printf) from a traced thread: show who printed.
+  if (num == 4 && args[0] == 1) {
+    thread->where();
+  }
 }
 
 void reportSlowSyscall(orbis::Thread *thread, int num, const std::uint64_t *args,
@@ -177,6 +227,9 @@ void orbis::syscall_entry(Thread *thread) {
       if (slowSyscallReportEnabled()) {
         reportSlowSyscall(thread, syscall_num, args,
                           std::chrono::steady_clock::now() - callStart);
+      }
+      if (traceThreadFilter() != nullptr) {
+        traceThreadSyscall(thread, syscall_num, args, result.value());
       }
 
       if (thread->tproc->onSysExit != nullptr) {
