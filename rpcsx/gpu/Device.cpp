@@ -1,3 +1,6 @@
+#include <atomic>
+#include <csignal>
+#include <execinfo.h>
 #include "Device.hpp"
 #include "FlipPipeline.hpp"
 #include "Renderer.hpp"
@@ -407,12 +410,46 @@ void Device::start() {
     }
   });
 
+  // Stall watchdog: if the GPU loop makes no progress for 5 s, signal this
+  // thread so it prints where it is stuck (a backtrace of the real stack).
+  static std::atomic<std::uint64_t> gpuLoopHeartbeat{0};
+  {
+    struct sigaction act{};
+    act.sa_handler = [](int) {
+      void *frames[64];
+      int count = ::backtrace(frames, 64);
+      static const char header[] = "[gpu-watchdog] GPU thread stalled at:\n";
+      ::write(2, header, sizeof(header) - 1);
+      ::backtrace_symbols_fd(frames, count, 2);
+    };
+    sigemptyset(&act.sa_mask);
+    sigaction(SIGRTMIN + 5, &act, nullptr);
+  }
+  static std::jthread gpuStallWatchdog(
+      [gpuThread = pthread_self()](std::stop_token stopToken) {
+        std::uint64_t last = gpuLoopHeartbeat.load();
+        int stalledSeconds = 0;
+        while (!stopToken.stop_requested()) {
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+          auto now = gpuLoopHeartbeat.load();
+          stalledSeconds = now == last ? stalledSeconds + 1 : 0;
+          last = now;
+          // RPCSX_GPU_SAMPLE=1: sample the GPU thread's stack every 2 s.
+          static const bool sample = std::getenv("RPCSX_GPU_SAMPLE") != nullptr;
+          static int tick = 0;
+          if (stalledSeconds == 5 || (sample && ++tick % 2 == 0)) {
+            pthread_kill(gpuThread, SIGRTMIN + 5);
+          }
+        }
+      });
+
   // Joysticks that GLFW reports as gamepads; logged once when they appear.
   std::array<bool, GLFW_JOYSTICK_LAST + 1> gamepadSeen{};
 
   glfwShowWindow(window);
 
   while (true) {
+    gpuLoopHeartbeat.fetch_add(1, std::memory_order::relaxed);
     {
       auto pollStart = std::chrono::steady_clock::now();
       glfwPollEvents();

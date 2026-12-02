@@ -672,6 +672,40 @@ struct ProcessParam {
   orbis::ptr<void> libcParam;
 };
 
+static void patchLibkernelExitCheck(orbis::Module *module) {
+  // libkernel's thread exit aborts the whole process ("thread exits with
+  // resources held!") when the thread still counts a held lock or critical
+  // section. That happens when a suspend request (Mono's GC) races with the
+  // thread's exit: libkernel defers the request until the thread's lock is
+  // released, by which time the thread is already dead. Guest signals arrive
+  // later in rpcsx than on hardware, so this killed ShellUI in about one boot
+  // in three. The leaked counters belong to a thread that is going away, so
+  // skip the check (RPCSX_KEEP_EXIT_CHECK=1 keeps it).
+  if (std::getenv("RPCSX_KEEP_EXIT_CHECK") == nullptr) {
+    // cmpl $0,0x2c(%rbx); jg panic; cmpl $0,0x30(%rbx); jle ok
+    static constexpr std::uint8_t kExitCheck[] = {
+        0x83, 0x7b, 0x2c, 0x00, 0x7f, 0x06, 0x83, 0x7b, 0x30, 0x00, 0x7e};
+    auto begin = static_cast<std::uint8_t *>(module->base);
+    auto end = begin + module->size;
+    auto it = std::search(begin, end, std::begin(kExitCheck),
+                          std::end(kExitCheck));
+    if (it != end) {
+      // Jump straight to the "ok" target of the jle (it + 10 + 2 + rel8).
+      auto target = it + std::size(kExitCheck) + 1 + std::int8_t(it[11]);
+      auto rel = target - (it + 2);
+      ::mprotect((void *)rx::alignDown(std::uint64_t(it), 0x1000), 0x2000,
+                 PROT_READ | PROT_WRITE | PROT_EXEC);
+      it[0] = 0xeb; // jmp rel8
+      it[1] = std::uint8_t(rel);
+      ::mprotect((void *)rx::alignDown(std::uint64_t(it), 0x1000), 0x2000,
+                 PROT_READ | PROT_EXEC);
+      std::println("patching libkernel thread exit check at +{:#x}",
+                   it - begin);
+    }
+  }
+
+}
+
 ExecEnv guestCreateExecEnv(orbis::Thread *mainThread,
                            const rx::Ref<orbis::Module> &executableModule,
                            bool isSystem) {
@@ -700,6 +734,10 @@ ExecEnv guestCreateExecEnv(orbis::Thread *mainThread,
       vfs::exists(executableModule->interp, mainThread)) {
     auto loader =
         rx::linker::loadModuleFile(executableModule->interp, mainThread);
+    if (std::string_view(executableModule->interp).find("libkernel") !=
+        std::string_view::npos) {
+      patchLibkernelExitCheck(loader.get());
+    }
     loader->id = mainThread->tproc->modulesMap.insert(loader);
     interpBase = reinterpret_cast<std::uint64_t>(loader->base);
     entryPoint = loader->entryPoint;
@@ -750,6 +788,8 @@ ExecEnv guestCreateExecEnv(orbis::Thread *mainThread,
       }
     }
   }
+
+  patchLibkernelExitCheck(libkernel.get());
 
   if (orbis::g_context->fwSdkVersion == 0) {
     auto moduleParam = reinterpret_cast<std::byte *>(libkernel->moduleParam);
