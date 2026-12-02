@@ -261,6 +261,18 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
     ImageViewKey renderTargetInfo{};
     renderTargetInfo.type = gnm::TextureType::Dim2D;
     renderTargetInfo.pitch = vkViewPortScissor.extent.width;
+    // The image spans from x = 0 to the scissor's right edge, so its pitch
+    // must cover that whole width. The scissor's width alone is below it when
+    // the scissor starts at x > 0 (the time zone map in the initial setup
+    // draws at x = 916, 116 wide); the copy with bufferRowLength < width made
+    // the NVIDIA copy engine fault (Xid 39) and hang the GPU thread. Only that
+    // case changes: use the surface's real pitch (CB_COLOR_PITCH.TILE_MAX).
+    if (vkViewPortScissor.offset.x > 0) {
+      std::uint32_t imageWidth =
+          vkViewPortScissor.offset.x + vkViewPortScissor.extent.width;
+      std::uint32_t surfacePitch = ((cbColor.pitch & 0x7ff) + 1) * 8;
+      renderTargetInfo.pitch = std::max(surfacePitch, imageWidth);
+    }
     renderTargetInfo.readAddress = static_cast<std::uint64_t>(cbColor.base)
                                    << 8;
     renderTargetInfo.writeAddress = renderTargetInfo.readAddress;

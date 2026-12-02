@@ -1,3 +1,4 @@
+#include "CopyTrace.hpp"
 #include "Device.hpp"
 #include "FlipPipeline.hpp"
 #include "Renderer.hpp"

@@ -753,7 +753,9 @@ vk::Context vk::Context::create(std::vector<const char *> requiredLayers,
             return layer == std::string_view("VK_LAYER_KHRONOS_validation");
           }) != requiredLayers.end();
 
-  if (validationPresent) {
+  // RPCSX_VK_DEBUG_PRINTF=1: enable shader debugPrintf with --validate. Off by
+  // default: the validation layer crashes in vkQueueSubmit2 with it on.
+  if (validationPresent && std::getenv("RPCSX_VK_DEBUG_PRINTF") != nullptr) {
     instanceCreateInfo.pNext = &validationFeatures;
   }
 
