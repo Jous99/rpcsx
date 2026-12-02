@@ -901,6 +901,9 @@ bool GraphicsPipe::processAllRings() {
   return allProcessed;
 }
 
+// Set by unknownPacket: drop the rest of the ring being processed.
+static thread_local bool g_dropCurrentRing = false;
+
 void GraphicsPipe::processRing(Ring &ring) {
   int cp = 1;
   if (ring.indirectLevel < 0) {
@@ -949,6 +952,12 @@ void GraphicsPipe::processRing(Ring &ring) {
         auto handler = commandHandlers[cp][op];
         if (!(this->*handler)(ring)) {
           reportRingStall(ring, cp, op);
+          return;
+        }
+
+        if (g_dropCurrentRing) {
+          g_dropCurrentRing = false;
+          ring.rptr = ring.wptr;
           return;
         }
 
@@ -2112,9 +2121,17 @@ bool GraphicsPipe::dumpConstRam(Ring &ring) {
 
 bool GraphicsPipe::unknownPacket(Ring &ring) {
   auto op = rx::getBits(ring.rptr[0], 15, 8);
+  auto name = gnm::pm4OpcodeToString(op);
 
-  rx::die("unimplemented gfx pm4 packet: {}, queue {}",
-          gnm::pm4OpcodeToString(op), ring.indirectLevel);
+  // Usually a corrupt or misaligned command stream rather than a real
+  // packet; aborting killed the whole emulator. Skip the rest of the ring.
+  std::println(stderr,
+               "unimplemented gfx pm4 packet {:#x} ({}), queue {}, header "
+               "{:#x}: skipping the rest of this ring",
+               op, name ? name : "?", ring.indirectLevel,
+               std::uint32_t(ring.rptr[0]));
+  g_dropCurrentRing = true;
+  return true;
 }
 
 bool GraphicsPipe::switchBuffer(Ring &ring) {
