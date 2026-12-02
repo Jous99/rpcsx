@@ -4,6 +4,9 @@
 #include "thread/Process.hpp"
 #include "thread/Thread.hpp"
 #include <algorithm>
+#include <thread>
+#include <mutex>
+#include <atomic>
 #include <array>
 #include <chrono>
 #include <cstdio>
@@ -112,6 +115,94 @@ void traceThreadSyscall(orbis::Thread *thread, int num,
           backtraceFor.end()) {
     thread->where();
   }
+}
+
+// Always-on, near-free record of the syscall each guest thread is in. A
+// background thread reports threads blocked in one syscall for > 15 s, to
+// find out what a stalled system is waiting for.
+struct BlockedSyscallRecord {
+  std::atomic<int> syscall{-1};
+  std::atomic<std::int64_t> sinceMs{0};
+  std::atomic<std::uint64_t> arg0{0};
+  int pid = 0;
+  int tid = 0;
+  char name[32]{};
+  bool reported = false;
+};
+
+struct BlockedSyscallRegistry {
+  std::mutex mutex;
+  std::vector<BlockedSyscallRecord *> records;
+};
+
+BlockedSyscallRegistry &blockedSyscalls() {
+  static auto *registry = [] {
+    auto result = new BlockedSyscallRegistry;
+    std::thread([result] {
+      while (true) {
+        std::this_thread::sleep_for(std::chrono::seconds(20));
+        auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                       .count();
+        std::lock_guard lock(result->mutex);
+        for (auto record : result->records) {
+          auto num = record->syscall.load();
+          auto blockedMs = now - record->sinceMs.load();
+          if (num < 0 || blockedMs < 15000) {
+            record->reported = false;
+            continue;
+          }
+          if (record->reported) {
+            continue;
+          }
+          record->reported = true;
+          char line[200];
+          int len = std::snprintf(
+              line, sizeof(line),
+              "[blocked] pid %d tid %d %s: sys %d for %lld s, arg0 %#llx\n",
+              record->pid, record->tid, record->name, num,
+              (long long)(blockedMs / 1000),
+              (unsigned long long)record->arg0.load());
+          ::write(2, line, len);
+        }
+      }
+    }).detach();
+    return result;
+  }();
+  return *registry;
+}
+
+struct BlockedSyscallSlot {
+  BlockedSyscallRecord record;
+  bool registered = false;
+  ~BlockedSyscallSlot() {
+    if (registered) {
+      auto &registry = blockedSyscalls();
+      std::lock_guard lock(registry.mutex);
+      std::erase(registry.records, &record);
+    }
+  }
+};
+
+void enterSyscallRecord(orbis::Thread *thread, int num, std::uint64_t arg0) {
+  thread_local BlockedSyscallSlot slot;
+  if (!slot.registered) {
+    slot.registered = true;
+    slot.record.pid = int(thread->tproc->pid);
+    slot.record.tid = int(thread->tid);
+    std::snprintf(slot.record.name, sizeof(slot.record.name), "%s",
+                  thread->name.c_str());
+    auto &registry = blockedSyscalls();
+    std::lock_guard lock(registry.mutex);
+    registry.records.push_back(&slot.record);
+  }
+  slot.record.arg0.store(arg0, std::memory_order::relaxed);
+  slot.record.sinceMs.store(
+      std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now().time_since_epoch())
+          .count(),
+      std::memory_order::relaxed);
+  slot.record.syscall.store(num, std::memory_order::relaxed);
 }
 
 void reportSlowSyscall(orbis::Thread *thread, int num, const std::uint64_t *args,
@@ -239,7 +330,9 @@ void orbis::syscall_entry(Thread *thread) {
       }
 
       auto callStart = std::chrono::steady_clock::now();
+      enterSyscallRecord(thread, syscall_num, args[0]);
       auto result = sysent.call(thread, args);
+      enterSyscallRecord(orbis::g_currentThread, -1, 0);
 
       thread = orbis::g_currentThread;
       if (slowSyscallReportEnabled()) {
