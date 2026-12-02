@@ -1593,6 +1593,9 @@ orbis::SysResult orbis::sys_ipmimgr_call(Thread *thread, uint op, uint kid,
     return sysIpmiClientConnect(thread, result, kid, params, paramsSz);
   case 0x463:
     return sysIpmiSessionGetClientAppId(thread, result, kid, params, paramsSz);
+  case 0x464:
+    return sysIpmiSessionGetClientProcType(thread, result, kid, params,
+                                           paramsSz);
   case 0x468:
     return sysIpmiSessionGetUserData(thread, result, kid, params, paramsSz);
   case 0x46a:

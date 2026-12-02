@@ -1221,6 +1221,39 @@ orbis::SysResult orbis::sysIpmiSessionGetClientAppId(Thread *thread,
   return uwrite<uint>(result, 0);
 }
 
+// op 0x464, sceIpmiMgrGetClientProcTypeBySessionKid(sessionKid, &type).
+// Reports the client process's budget type (0 BigApp, 1 MiniApp, 2 System,
+// 3 NonGameMiniApp). It was unimplemented and left the output at 0, so
+// ShellCore's SceUserService rejected CreateUser from ShellUI with
+// SCE_USER_SERVICE_ERROR_INTERNAL (CE-32901-5) at the end of the initial
+// setup.
+orbis::SysResult orbis::sysIpmiSessionGetClientProcType(Thread *thread,
+                                                        ptr<uint> result,
+                                                        uint kid,
+                                                        ptr<void> params,
+                                                        uint64_t paramsSz) {
+  struct IpmiGetClientProcTypeParam {
+    ptr<uint> type;
+  };
+
+  if (paramsSz != sizeof(IpmiGetClientProcTypeParam)) {
+    return ErrorCode::INVAL;
+  }
+
+  auto session = g_context->ipmiMap.get(kid).cast<IpmiSession>();
+  if (session == nullptr || session->client == nullptr ||
+      session->client->process == nullptr) {
+    return ErrorCode::INVAL;
+  }
+
+  IpmiGetClientProcTypeParam _params;
+  ORBIS_RET_ON_ERROR(uread(_params, ptr<IpmiGetClientProcTypeParam>(params)));
+  ORBIS_RET_ON_ERROR(uwrite(
+      _params.type,
+      static_cast<uint>(session->client->process->budgetProcessType)));
+  return uwrite<uint>(result, 0);
+}
+
 orbis::SysResult orbis::sysIpmiSessionGetUserData(Thread *thread,
                                                   ptr<uint> result, uint kid,
                                                   ptr<void> params,
