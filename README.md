@@ -391,6 +391,10 @@ Compared to upstream RPCSX:
 - Gamepad PS and Share buttons mapped.
 
 **Kernel**
+- IPMI op 0x464 (`sceIpmiMgrGetClientProcTypeBySessionKid`) reports the
+  client process's budget type. Unimplemented, it left the output at 0 and
+  SceUserService refused to create the user at the end of the initial setup
+  (CE-32901-5, `SCE_USER_SERVICE_ERROR_INTERNAL`).
 - Fixed a race on thread creation that passed a null host thread handle to
   `pthread_setschedparam`/`pthread_setaffinity_np`/`pthread_sigqueue` and
   killed SceShellCore.
