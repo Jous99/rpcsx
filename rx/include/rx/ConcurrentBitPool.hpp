@@ -31,6 +31,29 @@ class ConcurrentBitPool {
   static constexpr auto kWordBitWidth = sizeof(WordType) * 8;
 
 public:
+  // Returns false when every element is taken.
+  bool tryAcquire(ElementType &result) {
+    for (auto &node : mStorage) {
+      auto mask = node.load(std::memory_order::acquire);
+      while (true) {
+        auto bitIndex = std::countr_one(mask);
+        if (bitIndex >= kWordBitWidth) {
+          break;
+        }
+        auto pattern = static_cast<WordType>(1) << bitIndex;
+        if (node.compare_exchange_weak(mask, mask | pattern,
+                                       std::memory_order::release,
+                                       std::memory_order::relaxed)) {
+          auto wordIndex = &node - mStorage.data();
+          result =
+              static_cast<ElementType>(kWordBitWidth * wordIndex + bitIndex);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   ElementType acquire() {
     while (true) {
       for (auto &node : mStorage) {

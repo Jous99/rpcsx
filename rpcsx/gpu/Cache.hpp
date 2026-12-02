@@ -385,7 +385,7 @@ public:
 
     Buffer getMemoryTable() {
       if (mAcquiredMemoryTable + 1 == 0) {
-        mAcquiredMemoryTable = mParent->mMemoryTablePool.acquire();
+        mAcquiredMemoryTable = mParent->acquireFromPool(mParent->mMemoryTablePool);
       }
 
       auto &buffer = mParent->mMemoryTableBuffer;
@@ -403,7 +403,7 @@ public:
 
     Buffer getImageMemoryTable() {
       if (mAcquiredImageMemoryTable + 1 == 0) {
-        mAcquiredImageMemoryTable = mParent->mMemoryTablePool.acquire();
+        mAcquiredImageMemoryTable = mParent->acquireFromPool(mParent->mMemoryTablePool);
       }
 
       auto &buffer = mParent->mMemoryTableBuffer;
@@ -436,7 +436,7 @@ public:
     std::array<VkDescriptorSet, kGraphicsStages.size()> getDescriptorSets() {
       if (mAcquiredGraphicsDescriptorSet + 1 == 0) {
         mAcquiredGraphicsDescriptorSet =
-            mParent->mGraphicsDescriptorSetPool.acquire();
+            mParent->acquireFromPool(mParent->mGraphicsDescriptorSetPool);
       }
 
       return mParent->mGraphicsDescriptorSets[mAcquiredGraphicsDescriptorSet];
@@ -483,7 +483,7 @@ public:
     VkDescriptorSet getDescriptorSet() {
       if (mAcquiredComputeDescriptorSet + 1 == 0) {
         mAcquiredComputeDescriptorSet =
-            mParent->mComputeDescriptorSetPool.acquire();
+            mParent->acquireFromPool(mParent->mComputeDescriptorSetPool);
       }
 
       return mParent->mComputeDescriptorSets[mAcquiredComputeDescriptorSet];
@@ -511,7 +511,7 @@ private:
         std::memory_order::release, std::memory_order::relaxed)) {
     }
 
-    auto storageIndex = mTagStoragePool.acquire();
+    auto storageIndex = acquireFromPool(mTagStoragePool);
 
     // std::println("acquire tag storage {}", storageIndex);
     result.mStorage = mTagStorages + storageIndex;
@@ -596,6 +596,18 @@ public:
   // for the GPU after every draw.
   void deferUntilGpuDone(Scheduler &scheduler, std::function<void()> fn);
   static bool asyncDraws();
+
+  // Pooled per-draw resources are returned once the GPU is done with them
+  // (deferUntilGpuDone). When a pool runs dry, wait for the GPU and recycle
+  // them now instead of spinning forever in ConcurrentBitPool::acquire.
+  template <typename Pool>
+  decltype(std::declval<Pool &>().acquire()) acquireFromPool(Pool &pool) {
+    decltype(pool.acquire()) index{};
+    while (!pool.tryAcquire(index)) {
+      waitDeferredFlushes(false);
+    }
+    return index;
+  }
   static bool syncFlushesAtEop();
 
   [[nodiscard]] bool isInSync(rx::AddressRange range, TagId expTagId) {
