@@ -2369,6 +2369,8 @@ void Cache::Tag::release() {
   if (hasSubmits) {
     hasSubmits = false;
     mScheduler->submit();
+    // Not removable yet: skipping this wait stalls the GPU thread in a
+    // semaphore wait within a minute of boot.
     mScheduler->wait();
   }
 

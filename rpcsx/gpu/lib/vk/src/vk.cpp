@@ -1025,6 +1025,14 @@ bool vk::gpuWaitProfileEnabled() {
   return enabled;
 }
 
+bool vk::gpuSubmitWaitEnabled() {
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_SUBMIT_WAIT");
+    return value != nullptr && value[0] == '1';
+  }();
+  return enabled;
+}
+
 void vk::gpuWaitProfileRecord(const std::source_location &location,
                               std::chrono::steady_clock::duration took) {
   struct Entry {

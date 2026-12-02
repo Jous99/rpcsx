@@ -538,7 +538,13 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
   cacheTag.buildDescriptors(descriptorSets[0]);
 
   pipe.scheduler.submit();
-  pipe.scheduler.afterSubmit([cacheTag = std::move(cacheTag)] {});
+  if (!Cache::asyncDraws()) {
+    pipe.scheduler.afterSubmit([cacheTag = std::move(cacheTag)] {});
+  }
+  // With async draws the tag is released when this function returns, after
+  // the draw's submit below; its pooled resources are recycled once the GPU
+  // is done (Cache::deferUntilGpuDone), so the next submit doesn't have to
+  // wait for the GPU just to destroy it.
 
   auto commandBuffer = pipe.scheduler.getCommandBuffer();
 

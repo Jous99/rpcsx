@@ -194,6 +194,7 @@ touchpad click.
 | `RPCSX_LOG_LEVEL` | Kernel log level: `fatal`, `error`, `todo`, `success`, `warning`, `notice` (default) or `trace`. Lower levels run noticeably smoother; `trace` also prints symbolized backtraces. |
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
 | `RPCSX_GPU_REBAR` | `0` keeps GPU-visible guest buffers in system RAM even when Resizable BAR exposes CPU-mappable VRAM (default: use VRAM when available). |
+| `RPCSX_GPU_SUBMIT_WAIT=1` | `Scheduler::submit()` waits for the previous submission to finish before queueing the next one (old behaviour). |
 | `RPCSX_GPU_ASYNC_DRAWS` | `0` waits for the GPU after every draw and dispatch instead of recycling their pooled resources once the GPU is done. |
 | `RPCSX_GPU_COPY_ON_WRITE` | `0` waits for the GPU before refreshing a guest buffer it may still read, instead of giving that range a fresh buffer. |
 | `RPCSX_GPU_BATCH_WRITEBACK` | Experimental: `1` writes rendered surfaces back to guest memory once per EOP instead of after every draw (cuts tiling traffic ~5×, but the system UI still renders wrong with it). |
@@ -320,8 +321,6 @@ Compared to upstream RPCSX:
   dies, SceSysCore shuts the system down.
 - **Intermittent SIGBUS** in ShellCore/ShellUI (inside RPCSX's memory mapping
   path) — not caused by `/dev/shm` exhaustion.
-- `Scheduler::submit()` still waits for the previous submission before
-  queueing the next one.
 - Every draw that renders to a surface re-tiles the whole surface back to
   guest memory (~2 GB/s for the system UI). Batching it per EOP
   (`RPCSX_GPU_BATCH_WRITEBACK=1`) renders wrong: some reader still sees the
