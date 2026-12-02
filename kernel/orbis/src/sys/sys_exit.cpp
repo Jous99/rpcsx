@@ -1,11 +1,9 @@
 #include "KernelContext.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
 #include "thread/ProcessOps.hpp"
 #include "utils/Logs.hpp"
-#include <sys/resource.h>
-#include <sys/wait.h>
-#include <unistd.h>
 
 orbis::SysResult orbis::sys_exit(Thread *thread, sint status) {
   if (auto exit = thread->tproc->ops->exit) {
@@ -32,12 +30,11 @@ orbis::SysResult orbis::sys_wait4(Thread *thread, sint pid, ptr<sint> status,
     hostPid = process->hostPid;
   }
 
-  ::rusage hostUsage;
   while (true) {
-    int stat;
-    int result = ::wait4(hostPid, &stat, options, &hostUsage);
+    int stat = 0;
+    auto result = rpcsx::host::waitProcess(hostPid, options, stat);
     if (result < 0) {
-      return static_cast<ErrorCode>(errno);
+      return static_cast<ErrorCode>(-result);
     }
 
     ORBIS_LOG_ERROR(__FUNCTION__, pid, status, options, rusage, result, stat);

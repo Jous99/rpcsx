@@ -1,4 +1,5 @@
 #include "KernelContext.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
 #include "thread/ProcessOps.hpp"
@@ -122,8 +123,7 @@ orbis::SysResult orbis::sys_kill(Thread *thread, sint pid, sint signum) {
   }
 
   // FIXME: invoke subscriber thread
-  int result = ::sigqueue(hostPid, SIGUSR1, {.sival_int = signum});
-  if (result < 0) {
+  if (!rpcsx::host::interruptProcess(hostPid, signum)) {
     return static_cast<ErrorCode>(errno);
   }
 

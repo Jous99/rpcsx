@@ -5,10 +5,9 @@
 #include "thread/cpuset.hpp"
 #include "utils/Logs.hpp"
 
+#include "rpcsx/host/Thread.hpp"
+
 #include <bit>
-#include <pthread.h>
-#include <sched.h>
-#include <sys/sysinfo.h>
 
 enum class CpuLevel {
   Root = 1,
@@ -24,9 +23,10 @@ enum class CpuWhich {
   Jail = 5,
 };
 
-static cpu_set_t toHostCpuSet(orbis::cpuset cpuSet) {
-  const int procCount = get_nprocs();
-  cpu_set_t result{};
+// Returns a host CPU mask: bit N is host CPU N.
+static std::uint64_t toHostCpuSet(orbis::cpuset cpuSet) {
+  const unsigned procCount = rpcsx::host::hostCpuCount();
+  std::uint64_t result = 0;
 
   for (unsigned cpu = std::countr_zero(cpuSet.bits);
        cpu < sizeof(cpuSet.bits) * 8;
@@ -39,10 +39,12 @@ static cpu_set_t toHostCpuSet(orbis::cpuset cpuSet) {
     }
 
     ORBIS_LOG_ERROR(__FUNCTION__, cpu, hostCpu);
-    CPU_SET(hostCpu, &result);
+    if (hostCpu < 64) {
+      result |= std::uint64_t{1} << hostCpu;
+    }
   }
 
-  ORBIS_LOG_ERROR(__FUNCTION__, procCount, result.__bits[0], cpuSet.bits);
+  ORBIS_LOG_ERROR(__FUNCTION__, procCount, result, cpuSet.bits);
   return result;
 }
 
@@ -152,8 +154,7 @@ orbis::SysResult orbis::sys_cpuset_setaffinity(Thread *thread, cpulevel_t level,
       }
       auto hostCpuSet = toHostCpuSet(whichThread->affinity);
       ORBIS_LOG_ERROR(__FUNCTION__, threadHandle, thread->tid, id);
-      if (pthread_setaffinity_np(threadHandle, sizeof(hostCpuSet),
-                                 &hostCpuSet)) {
+      if (!rpcsx::host::setThreadAffinity(threadHandle, hostCpuSet)) {
         ORBIS_LOG_ERROR(__FUNCTION__,
                         "failed to set affinity mask for host thread",
                         whichThread->hostTid, whichThread->affinity.bits);
@@ -177,8 +178,8 @@ orbis::SysResult orbis::sys_cpuset_setaffinity(Thread *thread, cpulevel_t level,
       ORBIS_RET_ON_ERROR(uread(whichProcess->affinity, mask));
       auto hostCpuSet = toHostCpuSet(whichProcess->affinity);
 
-      if (sched_setaffinity(whichProcess->hostPid, sizeof(hostCpuSet),
-                            &hostCpuSet)) {
+      if (!rpcsx::host::setProcessAffinity(whichProcess->hostPid,
+                                            hostCpuSet)) {
         ORBIS_LOG_ERROR(__FUNCTION__,
                         "failed to set affinity mask for host process",
                         whichProcess->hostPid, whichProcess->affinity.bits);

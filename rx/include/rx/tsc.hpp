@@ -4,7 +4,7 @@
 #include <cstdint>
 
 #ifdef _M_X64
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 extern "C" std::uint64_t __rdtsc();
 #else
 #include <immintrin.h>

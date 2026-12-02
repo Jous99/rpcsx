@@ -4,6 +4,7 @@
 // Do not include this header directly: include "rpcsx/host/Context.hpp".
 
 #include "orbis/thread/RegisterId.hpp"
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <ucontext.h>
@@ -60,6 +61,18 @@ inline greg_t &contextRegister(NativeContext &context, orbis::RegisterId id) {
                static_cast<int>(id));
   std::abort();
 }
+
+namespace detail {
+inline std::uint64_t readNativeRegister(NativeContext &context,
+                                        orbis::RegisterId id) {
+  return contextRegister(context, id);
+}
+
+inline void writeNativeRegister(NativeContext &context, orbis::RegisterId id,
+                                std::uint64_t value) {
+  contextRegister(context, id) = value;
+}
+} // namespace detail
 
 // Bit 1 of the x86 page fault error code is set for write accesses.
 inline bool isWriteFault(const NativeContext &context) {

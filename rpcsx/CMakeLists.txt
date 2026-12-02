@@ -2,6 +2,13 @@ add_library(standalone-config INTERFACE)
 target_include_directories(standalone-config INTERFACE orbis-kernel-config host/include)
 add_library(orbis::kernel::config ALIAS standalone-config)
 
+if(WIN32)
+  # Keep <windows.h> and the CRT from defining macros that clash with names in
+  # the kernel (min/max, OVERFLOW, DOMAIN, ...).
+  target_compile_definitions(standalone-config INTERFACE
+    NOMINMAX WIN32_LEAN_AND_MEAN _CRT_DECLARE_NONSTDC_NAMES=0)
+endif()
+
 add_subdirectory(cpu)
 
 if(LINUX AND WITH_PS4)

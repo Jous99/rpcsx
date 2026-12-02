@@ -9,6 +9,12 @@
 #include <immintrin.h>
 #include <type_traits>
 
+#ifdef _WIN32
+// pid_t is used outside the orbis namespace too, like the POSIX headers
+// declare it. Windows has no pid_t of its own.
+using pid_t = std::int32_t;
+#endif
+
 namespace orbis {
 using int8_t = std::int8_t;
 using int16_t = std::int16_t;
@@ -35,6 +41,24 @@ using ulong = uint64_t;
 
 using uintptr_t = uint64_t;
 using intptr_t = int64_t;
+
+#ifdef _WIN32
+// POSIX types that appear in syscall signatures. Linux provides them through
+// its headers; on Windows they get the sizes they have on Linux x86-64. They
+// live in the orbis namespace so they cannot clash with Windows' own fd_set.
+using mode_t = uint32_t;
+using id_t = uint32_t;
+using pid_t = ::pid_t;
+using dev_t = uint64_t;
+using clockid_t = int32_t;
+using __socklen_t = uint32_t;
+struct sigset_t {
+  uint64_t bits[16];
+};
+struct fd_set {
+  uint64_t bits[16];
+};
+#endif
 
 template <typename T> using ptr = T *;
 template <typename T> using cptr = T *const;

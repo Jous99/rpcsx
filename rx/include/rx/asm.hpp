@@ -9,7 +9,7 @@ extern bool g_use_rtm;
 extern u64 g_rtm_tx_limit1;
 
 #ifdef _M_X64
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 extern "C" {
 u32 _xbegin();
 void _xend();
@@ -86,7 +86,7 @@ constexpr u8 rol8(u8 x, u8 n) {
     return (x << (n & 7)) | (x >> ((-n & 7)));
   }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return _rotl8(x, n);
 #elif defined(__clang__)
   return __builtin_rotateleft8(x, n);
@@ -102,7 +102,7 @@ constexpr u16 rol16(u16 x, u16 n) {
     return (x << (n & 15)) | (x >> ((-n & 15)));
   }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return _rotl16(x, static_cast<uchar>(n));
 #elif defined(__clang__)
   return __builtin_rotateleft16(x, n);
@@ -118,7 +118,7 @@ constexpr u32 rol32(u32 x, u32 n) {
     return (x << (n & 31)) | (x >> (((0 - n) & 31)));
   }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return _rotl(x, n);
 #elif defined(__clang__)
   return __builtin_rotateleft32(x, n);
@@ -132,7 +132,7 @@ constexpr u64 rol64(u64 x, u64 n) {
     return (x << (n & 63)) | (x >> (((0 - n) & 63)));
   }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return _rotl64(x, static_cast<int>(n));
 #elif defined(__clang__)
   return __builtin_rotateleft64(x, n);
@@ -142,7 +142,7 @@ constexpr u64 rol64(u64 x, u64 n) {
 }
 
 constexpr u32 popcnt64(u64 v) {
-#if !defined(_MSC_VER) || defined(__SSE4_2__)
+#if (!defined(_MSC_VER) || defined(__clang__)) || defined(__SSE4_2__)
   if (std::is_constant_evaluated())
 #endif
   {
@@ -154,8 +154,8 @@ constexpr u32 popcnt64(u64 v) {
     return static_cast<u32>((v >> 32) + v);
   }
 
-#if !defined(_MSC_VER) || defined(__SSE4_2__)
-#ifdef _MSC_VER
+#if (!defined(_MSC_VER) || defined(__clang__)) || defined(__SSE4_2__)
+#if defined(_MSC_VER) && !defined(__clang__)
   return static_cast<u32>(__popcnt64(v));
 #else
   return __builtin_popcountll(v);
@@ -164,7 +164,7 @@ constexpr u32 popcnt64(u64 v) {
 }
 
 constexpr u32 popcnt128(const u128 &v) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return popcnt64(v.lo) + popcnt64(v.hi);
 #else
   return popcnt64(v) + popcnt64(v >> 64);
@@ -172,20 +172,20 @@ constexpr u32 popcnt128(const u128 &v) {
 }
 
 constexpr u64 umulh64(u64 x, u64 y) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   if (std::is_constant_evaluated())
 #endif
   {
     return static_cast<u64>((u128{x} * u128{y}) >> 64);
   }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return __umulh(x, y);
 #endif
 }
 
 inline s64 mulh64(s64 x, s64 y) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   return __mulh(x, y);
 #else
   return (s128{x} * s128{y}) >> 64;
@@ -193,7 +193,7 @@ inline s64 mulh64(s64 x, s64 y) {
 }
 
 inline s64 div128(s64 high, s64 low, s64 divisor, s64 *remainder = nullptr) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   s64 rem = 0;
   s64 r = _div128(high, low, divisor, &rem);
 
@@ -212,7 +212,7 @@ inline s64 div128(s64 high, s64 low, s64 divisor, s64 *remainder = nullptr) {
 }
 
 inline u64 udiv128(u64 high, u64 low, u64 divisor, u64 *remainder = nullptr) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   u64 rem = 0;
   u64 r = _udiv128(high, low, divisor, &rem);
 
@@ -230,7 +230,7 @@ inline u64 udiv128(u64 high, u64 low, u64 divisor, u64 *remainder = nullptr) {
   return r;
 }
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 inline u128 operator/(u128 lhs, u64 rhs) {
   u64 rem = 0;
   return _udiv128(lhs.hi, lhs.lo, rhs, &rem);
@@ -238,7 +238,7 @@ inline u128 operator/(u128 lhs, u64 rhs) {
 #endif
 
 constexpr u32 ctz128(u128 arg) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   if (!arg.lo)
     return std::countr_zero(arg.hi) + 64u;
   else
@@ -252,7 +252,7 @@ constexpr u32 ctz128(u128 arg) {
 }
 
 constexpr u32 clz128(u128 arg) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   if (arg.hi)
     return std::countl_zero(arg.hi);
   else
@@ -344,7 +344,7 @@ template <UnsignedInt T> constexpr T mul_saturate(T factor1, T factor2) {
 }
 
 inline void trigger_write_page_fault(void *ptr) {
-#if defined(ARCH_X64) && !defined(_MSC_VER)
+#if defined(ARCH_X64) && (!defined(_MSC_VER) || defined(__clang__))
   __asm__ volatile("lock orl $0, 0(%0)" ::"r"(ptr));
 #elif defined(ARCH_ARM64) && !defined(ANDROID)
   u32 value = 0;
@@ -359,6 +359,6 @@ inline void trigger_write_page_fault(void *ptr) {
 }
 } // namespace rx
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 using rx::operator/;
 #endif

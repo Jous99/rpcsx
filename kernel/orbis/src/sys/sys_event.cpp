@@ -1,5 +1,6 @@
 #include "KernelAllocator.hpp"
 #include "KernelContext.hpp"
+#include "rpcsx/host/File.hpp"
 #include "sys/sysproto.hpp"
 
 #include "thread/Process.hpp"
@@ -7,7 +8,6 @@
 #include <chrono>
 #include <list>
 #include <span>
-#include <sys/select.h>
 
 orbis::SysResult orbis::sys_kqueue(Thread *thread) {
   auto queue = knew<KQueue>();
@@ -38,25 +38,11 @@ orbis::SysResult orbis::sys_kqueueex(Thread *thread, ptr<char> name,
 }
 
 static bool isReadEventTriggered(int hostFd) {
-  fd_set fds{};
-  FD_SET(hostFd, &fds);
-  timeval timeout{};
-  if (::select(hostFd + 1, &fds, nullptr, nullptr, &timeout) < 0) {
-    return false;
-  }
-
-  return FD_ISSET(hostFd, &fds);
+  return rpcsx::host::isReadReady(hostFd);
 }
 
 static bool isWriteEventTriggered(int hostFd) {
-  fd_set fds{};
-  FD_SET(hostFd, &fds);
-  timeval timeout{};
-  if (::select(hostFd + 1, nullptr, &fds, nullptr, &timeout) < 0) {
-    return false;
-  }
-
-  return FD_ISSET(hostFd, &fds);
+  return rpcsx::host::isWriteReady(hostFd);
 }
 
 namespace orbis {
