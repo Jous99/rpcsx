@@ -2,11 +2,11 @@
 
 #include "orbis/error.hpp"
 #include "orbis/thread/RegisterId.hpp"
+#include "rpcsx/host/Context.hpp"
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <immintrin.h>
-#include <sys/ucontext.h>
 #include <type_traits>
 
 namespace orbis {
@@ -110,108 +110,11 @@ template <typename T>
 }
 
 inline uint64_t readRegister(void *context, RegisterId id) {
-  auto c = &reinterpret_cast<ucontext_t *>(context)->uc_mcontext;
-  switch (id) {
-  case RegisterId::r15:
-    return c->gregs[REG_R15];
-  case RegisterId::r14:
-    return c->gregs[REG_R14];
-  case RegisterId::r13:
-    return c->gregs[REG_R13];
-  case RegisterId::r12:
-    return c->gregs[REG_R12];
-  case RegisterId::r11:
-    return c->gregs[REG_R11];
-  case RegisterId::r10:
-    return c->gregs[REG_R10];
-  case RegisterId::r9:
-    return c->gregs[REG_R9];
-  case RegisterId::r8:
-    return c->gregs[REG_R8];
-  case RegisterId::rdi:
-    return c->gregs[REG_RDI];
-  case RegisterId::rsi:
-    return c->gregs[REG_RSI];
-  case RegisterId::rbp:
-    return c->gregs[REG_RBP];
-  case RegisterId::rbx:
-    return c->gregs[REG_RBX];
-  case RegisterId::rdx:
-    return c->gregs[REG_RDX];
-  case RegisterId::rcx:
-    return c->gregs[REG_RCX];
-  case RegisterId::rax:
-    return c->gregs[REG_RAX];
-  case RegisterId::rsp:
-    return c->gregs[REG_RSP];
-  case RegisterId::rflags:
-    return c->gregs[REG_EFL];
-  case RegisterId::rip:
-    return c->gregs[REG_RIP];
-  }
-  std::fprintf(stderr, "***ERROR*** Unhandled RegisterId %d\n",
-               static_cast<int>(id));
-  std::abort();
+  return rpcsx::host::readRegister(context, id);
 }
 
 inline void writeRegister(void *context, RegisterId id, uint64_t value) {
-  auto c = &reinterpret_cast<ucontext_t *>(context)->uc_mcontext;
-  switch (id) {
-  case RegisterId::r15:
-    c->gregs[REG_R15] = value;
-    return;
-  case RegisterId::r14:
-    c->gregs[REG_R14] = value;
-    return;
-  case RegisterId::r13:
-    c->gregs[REG_R13] = value;
-    return;
-  case RegisterId::r12:
-    c->gregs[REG_R12] = value;
-    return;
-  case RegisterId::r11:
-    c->gregs[REG_R11] = value;
-    return;
-  case RegisterId::r10:
-    c->gregs[REG_R10] = value;
-    return;
-  case RegisterId::r9:
-    c->gregs[REG_R9] = value;
-    return;
-  case RegisterId::r8:
-    c->gregs[REG_R8] = value;
-    return;
-  case RegisterId::rdi:
-    c->gregs[REG_RDI] = value;
-    return;
-  case RegisterId::rsi:
-    c->gregs[REG_RSI] = value;
-    return;
-  case RegisterId::rbp:
-    c->gregs[REG_RBP] = value;
-    return;
-  case RegisterId::rbx:
-    c->gregs[REG_RBX] = value;
-    return;
-  case RegisterId::rdx:
-    c->gregs[REG_RDX] = value;
-    return;
-  case RegisterId::rcx:
-    c->gregs[REG_RCX] = value;
-    return;
-  case RegisterId::rax:
-    c->gregs[REG_RAX] = value;
-    return;
-  case RegisterId::rsp:
-    c->gregs[REG_RSP] = value;
-    return;
-  case RegisterId::rflags:
-    c->gregs[REG_EFL] = value;
-    return;
-  case RegisterId::rip:
-    c->gregs[REG_RIP] = value;
-    return;
-  }
+  rpcsx::host::writeRegister(context, id, value);
 }
 
 } // namespace orbis

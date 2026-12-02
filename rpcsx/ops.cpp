@@ -571,16 +571,20 @@ SysResult thr_new(orbis::Thread *thread, orbis::ptr<thr_param> param,
         childThread->nativeHandle = pthread_self();
         static_cast<void>(
             uwrite(_param.child_tid, slong(childThread->tid))); // TODO: verify
-        auto context = new ucontext_t{};
+        auto context = rpcsx::host::createContext();
 
-        context->uc_mcontext.gregs[REG_RDI] =
-            reinterpret_cast<std::uintptr_t>(_param.arg);
-        context->uc_mcontext.gregs[REG_RSI] =
-            reinterpret_cast<std::uintptr_t>(_param.arg);
-        context->uc_mcontext.gregs[REG_RSP] =
-            reinterpret_cast<std::uintptr_t>(childThread->stackEnd);
-        context->uc_mcontext.gregs[REG_RIP] =
-            reinterpret_cast<std::uintptr_t>(_param.start_func);
+        rpcsx::host::writeRegister(
+            context, orbis::RegisterId::rdi,
+            reinterpret_cast<std::uintptr_t>(_param.arg));
+        rpcsx::host::writeRegister(
+            context, orbis::RegisterId::rsi,
+            reinterpret_cast<std::uintptr_t>(_param.arg));
+        rpcsx::host::writeRegister(
+            context, orbis::RegisterId::rsp,
+            reinterpret_cast<std::uintptr_t>(childThread->stackEnd));
+        rpcsx::host::writeRegister(
+            context, orbis::RegisterId::rip,
+            reinterpret_cast<std::uintptr_t>(_param.start_func));
 
         childThread->hostTid = ::gettid();
         childThread->context = context;
@@ -936,7 +940,7 @@ SysResult registerEhFrames(Thread *thread) {
 }
 
 void where(Thread *thread) {
-  rx::printStackTrace((ucontext_t *)thread->context, thread, 2);
+  rx::printStackTrace(rpcsx::host::nativeContext(thread->context), thread, 2);
 }
 
 void block(Thread *thread) {
@@ -967,7 +971,7 @@ void unblock(Thread *thread) {
   // ORBIS_LOG_ERROR("unblocking thread", thread->tid,
   //                 orbis::g_currentThread->tid);
   rx::thread::copyContext(thread, thread->sigReturns.emplace_back(),
-                          *reinterpret_cast<ucontext_t *>(thread->context));
+                          *rpcsx::host::nativeContext(thread->context));
 
   auto altStack = malloc(rx::thread::getSigAltStackSize());
   thread->altStack.push_back(altStack);

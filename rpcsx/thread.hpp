@@ -1,6 +1,10 @@
 #pragma once
 
+// Host side of guest threads: entering guest code, catching its syscalls and
+// delivering guest signals. Implemented per host OS in rpcsx/host/<os>/.
+
 #include "orbis/thread/Thread.hpp"
+#include "rpcsx/host/Context.hpp"
 
 namespace rx::thread {
 std::size_t getSigAltStackSize();
@@ -10,11 +14,11 @@ void *setupSignalStack();
 void *setupSignalStack(void *address);
 void setupThisThread();
 
-void copyContext(orbis::MContext &dst, const mcontext_t &src);
+void copyContext(orbis::MContext &dst, const rpcsx::host::NativeContext &src);
 void copyContext(orbis::Thread *thread, orbis::UContext &dst,
-                 const ucontext_t &src);
+                 const rpcsx::host::NativeContext &src);
 bool invokeSignalHandler(orbis::Thread *thread, int signo,
-                         ucontext_t *context = nullptr);
+                         rpcsx::host::NativeContext *context = nullptr);
 void setContext(orbis::Thread *thread, const orbis::UContext &src);
 void invoke(orbis::Thread *thread);
 } // namespace rx::thread

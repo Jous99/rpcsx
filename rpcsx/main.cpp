@@ -66,8 +66,8 @@ handle_signal(int sig, siginfo_t *info, void *ucontext) {
       signalAddress >= orbis::kMinAddress &&
       signalAddress < orbis::kMaxAddress) {
     auto vmid = orbis::g_currentThread->tproc->vmId;
-    auto ctx = reinterpret_cast<ucontext_t *>(ucontext);
-    bool isWrite = (ctx->uc_mcontext.gregs[REG_ERR] & 0x2) != 0;
+    bool isWrite =
+        rpcsx::host::isWriteFault(*rpcsx::host::nativeContext(ucontext));
     auto origVmProt = vm::getPageProtection(signalAddress);
     int prot = 0;
     auto page = signalAddress / rx::mem::pageSize;
@@ -169,10 +169,10 @@ handle_signal(int sig, siginfo_t *info, void *ucontext) {
     }
 
     if (orbis::g_currentThread) {
-      rx::printStackTrace(reinterpret_cast<ucontext_t *>(ucontext),
+      rx::printStackTrace(rpcsx::host::nativeContext(ucontext),
                           orbis::g_currentThread, 2);
     } else {
-      rx::printStackTrace(reinterpret_cast<ucontext_t *>(ucontext), 2);
+      rx::printStackTrace(rpcsx::host::nativeContext(ucontext), 2);
     }
 
     if (orbis::g_currentThread != nullptr) {
@@ -193,9 +193,10 @@ handle_signal(int sig, siginfo_t *info, void *ucontext) {
       };
 
       if (auto guestSigno = toGuestSigno(sig)) {
-        auto context = reinterpret_cast<ucontext_t *>(ucontext);
+        auto context = rpcsx::host::nativeContext(ucontext);
         bool inGuestCode =
-            context->uc_mcontext.gregs[REG_RIP] < orbis::kMaxAddress;
+            rpcsx::host::readRegister(context, orbis::RegisterId::rip) <
+            orbis::kMaxAddress;
 
         if (inGuestCode) {
           if (rx::thread::invokeSignalHandler(orbis::g_currentThread,
@@ -618,15 +619,17 @@ int guestExec(orbis::Thread *mainThread, ExecEnv execEnv,
 
   memcpy(arg, auxv, sizeof(auxv));
 
-  auto context = new ucontext_t{};
+  auto context = rpcsx::host::createContext();
 
-  context->uc_mcontext.gregs[REG_RDI] = sp;
-  context->uc_mcontext.gregs[REG_RSP] = sp;
+  rpcsx::host::writeRegister(context, orbis::RegisterId::rdi, sp);
+  rpcsx::host::writeRegister(context, orbis::RegisterId::rsp, sp);
 
   // FIXME: should be at guest user space
-  context->uc_mcontext.gregs[REG_RDX] =
-      reinterpret_cast<std::uint64_t>(+[] { std::printf("At exit\n"); });
-  context->uc_mcontext.gregs[REG_RIP] = execEnv.entryPoint;
+  rpcsx::host::writeRegister(
+      context, orbis::RegisterId::rdx,
+      reinterpret_cast<std::uint64_t>(+[] { std::printf("At exit\n"); }));
+  rpcsx::host::writeRegister(context, orbis::RegisterId::rip,
+                             execEnv.entryPoint);
 
   mainThread->context = context;
   rx::thread::invoke(mainThread);

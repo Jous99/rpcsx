@@ -1,5 +1,5 @@
 add_library(standalone-config INTERFACE)
-target_include_directories(standalone-config INTERFACE orbis-kernel-config)
+target_include_directories(standalone-config INTERFACE orbis-kernel-config host/include)
 add_library(orbis::kernel::config ALIAS standalone-config)
 
 add_subdirectory(cpu)
@@ -77,7 +77,7 @@ if(LINUX AND WITH_PS4)
     ops.cpp
     linker.cpp
     io-device.cpp
-    thread.cpp
+    host/linux/thread.cpp
     vfs.cpp
     ipmi.cpp
   )

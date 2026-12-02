@@ -48,12 +48,13 @@ std::size_t rx::printAddressLocation(char *dest, std::size_t destLen,
         (std::string_view(module->soName).contains(".dll.") ||
          std::string_view(module->soName).contains(".exe."))) {
       allowMonoDebug = false;
-      auto ctx = reinterpret_cast<ucontext_t *>(thread->context);
       rx::thread::setupSignalStack();
       auto prevFs = _readfsbase_u64();
       _writefsbase_u64(thread->fsBase);
       name =
-          callGuest(address, monoPimpAddress, ctx->uc_mcontext.gregs[REG_RSP]);
+          callGuest(address, monoPimpAddress,
+                    rpcsx::host::readRegister(thread->context,
+                                              orbis::RegisterId::rsp));
       _writefsbase_u64(prevFs);
       allowMonoDebug = true;
     }
