@@ -54,6 +54,7 @@ struct NetEventState {
     // events are pending (libSceNet's WaitCB blocks on that, and SceNetCtl
     // handles requests such as "connect" only between waits).
     rx::Ref<orbis::EventEmitter> emitter;
+    int ifindex = -1; // interface it was registered for (-1: all)
   };
   // (pid, event socket) -> state
   std::map<std::pair<int, std::uint32_t>, Socket> sockets;
@@ -76,11 +77,11 @@ NetEventState &netEvents() {
 }
 } // namespace
 
-void orbis::netQueueEvent(int pid, std::uint64_t mask) {
+void orbis::netQueueEvent(int pid, std::uint64_t mask, int ifindex) {
   auto &state = netEvents();
   std::lock_guard lock(state.mutex);
   for (auto &[key, pending] : state.sockets) {
-    if (key.first == pid) {
+    if (key.first == pid && (ifindex < 0 || pending.ifindex == ifindex)) {
       pending.pending |= mask;
       if (pending.emitter) {
         pending.emitter->emit(kEvFiltRead);
@@ -115,6 +116,7 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
     std::uint32_t eventSocket = 0;
     ORBIS_RET_ON_ERROR(uread(eventSocket, ptr<std::uint32_t>(buf)));
     NetEventState::Socket socket;
+    socket.ifindex = fd;
     if (auto file = thread->tproc->fileDescriptors.get(eventSocket)) {
       if (file->event == nullptr) {
         file->event = knew<EventEmitter>();
@@ -138,12 +140,12 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
       if (it != state.sockets.end()) {
         mask = std::exchange(it->second.pending, 0);
         auto now = std::chrono::steady_clock::now();
-        if (netLinkDown() &&
+        if (netLinkDown() && it->second.ifindex == kNetEth0Index &&
             now - it->second.lastLinkReport >= std::chrono::seconds(1)) {
           it->second.lastLinkReport = now;
           // Report it on the next fetch and make the socket readable so a
           // blocked WaitCB returns.
-          it->second.pending |= kNetEventEtherLinkDown;
+          it->second.pending |= kNetEventEtherLinkChange;
           if (it->second.emitter) {
             it->second.emitter->emit(kEvFiltRead);
           }

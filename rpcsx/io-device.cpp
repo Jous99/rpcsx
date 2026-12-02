@@ -489,11 +489,12 @@ static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
         orbis::ptr<std::uint16_t>(static_cast<std::byte *>(argp) + 16)));
     std::uint64_t events = (flags & kIffUp) ? orbis::kNetEventInterfaceUp
                                             : orbis::kNetEventInterfaceDown;
-    if ((flags & kIffUp) && !netLinkUp()) {
-      events |= orbis::kNetEventEtherLinkDown;
+    if (flags & kIffUp) {
+      events |= orbis::kNetEventEtherLinkChange;
     }
     ORBIS_LOG_WARNING("socket ioctl: SIOCSIFFLAGS", soc->name, flags, events);
-    orbis::netQueueEvent(int(thread->tproc->pid), events);
+    orbis::netQueueEvent(int(thread->tproc->pid), events,
+                         orbis::kNetEth0Index);
     return {};
   }
 
