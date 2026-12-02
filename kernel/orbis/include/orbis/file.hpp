@@ -77,6 +77,9 @@ struct FileOps {
 struct File : rx::RcBase {
   rx::shared_mutex mtx;
   rx::Ref<EventEmitter> event;
+  // Whether a new EVFILT_READ note on this file starts triggered. Files whose
+  // emitter signals every readable moment (network event sockets) set false.
+  bool readTriggeredOnSubscribe = true;
   const FileOps *ops = nullptr;
   rx::Ref<IoDevice> device;
   std::uint64_t nextOff = 0;
