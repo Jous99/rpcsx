@@ -1,3 +1,4 @@
+#include "CopyTrace.hpp"
 #include <atomic>
 #include <csignal>
 #include <execinfo.h>
@@ -439,6 +440,9 @@ void Device::start() {
           static int tick = 0;
           if (stalledSeconds == 5 || (sample && ++tick % 2 == 0)) {
             pthread_kill(gpuThread, SIGRTMIN + 5);
+          }
+          if (stalledSeconds == 5) {
+            amdgpu::copytrace::dump();
           }
         }
       });

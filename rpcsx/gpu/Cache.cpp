@@ -1,3 +1,4 @@
+#include "CopyTrace.hpp"
 #include "Cache.hpp"
 #include "Device.hpp"
 #include "amdgpu/tiler.hpp"
@@ -777,6 +778,11 @@ struct CachedBuffer : Cache::Entry {
            .size = selfRange.size()});
     }
 
+    for (auto &region : regions) {
+      copytrace::record("buffer-update", (std::uint64_t)from->buffer.getHandle(),
+                        (std::uint64_t)buffer.getHandle(), region.srcOffset,
+                        region.dstOffset, region.size);
+    }
     vkCmdCopyBuffer(tag.getScheduler().getCommandBuffer(),
                     from->buffer.getHandle(), buffer.getHandle(),
                     regions.size(), regions.data());
@@ -971,6 +977,11 @@ struct CachedImageBuffer : Cache::Entry {
       });
     }
 
+    for (auto &region : regions) {
+      copytrace::record("imgbuf-read-linear", (std::uint64_t)tiledBuffer.handle,
+                        (std::uint64_t)buffer.getHandle(), region.srcOffset,
+                        region.dstOffset, region.size);
+    }
     vkCmdCopyBuffer(sched.getCommandBuffer(), tiledBuffer.handle,
                     buffer.getHandle(), regions.size(), regions.data());
   }
@@ -1004,6 +1015,11 @@ struct CachedImageBuffer : Cache::Entry {
       });
     }
 
+    for (auto &region : regions) {
+      copytrace::record("imgbuf-write-linear", (std::uint64_t)buffer.getHandle(),
+                        (std::uint64_t)tiledBuffer.handle, region.srcOffset,
+                        region.dstOffset, region.size);
+    }
     vkCmdCopyBuffer(scheduler.getCommandBuffer(), buffer.getHandle(),
                     tiledBuffer.handle, regions.size(), regions.data());
   }
@@ -1151,6 +1167,16 @@ struct CachedImage : Cache::Entry {
                           VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, subresource);
 
+    for (auto &region : regions) {
+      copytrace::record("buffer-to-image", (std::uint64_t)imageBuffer.handle,
+                        (std::uint64_t)image.getHandle(), region.bufferOffset,
+                        region.bufferRowLength |
+                            (std::uint64_t(region.imageSubresource.mipLevel) << 32) |
+                            (std::uint64_t(region.imageSubresource.layerCount) << 48),
+                        region.imageExtent.width |
+                            (std::uint64_t(region.imageExtent.height) << 24) |
+                            (std::uint64_t(region.imageExtent.depth) << 48));
+    }
     vkCmdCopyBufferToImage(
         sched.getCommandBuffer(), imageBuffer.handle, image.getHandle(),
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(), regions.data());
@@ -1195,6 +1221,16 @@ struct CachedImage : Cache::Entry {
         scheduler.getCommandBuffer(), image, VK_IMAGE_LAYOUT_GENERAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, subresourceRange);
 
+    for (auto &region : regions) {
+      copytrace::record("image-to-buffer", (std::uint64_t)imageBuffer.handle,
+                        (std::uint64_t)image.getHandle(), region.bufferOffset,
+                        region.bufferRowLength |
+                            (std::uint64_t(region.imageSubresource.mipLevel) << 32) |
+                            (std::uint64_t(region.imageSubresource.layerCount) << 48),
+                        region.imageExtent.width |
+                            (std::uint64_t(region.imageExtent.height) << 24) |
+                            (std::uint64_t(region.imageExtent.depth) << 48));
+    }
     vkCmdCopyImageToBuffer(scheduler.getCommandBuffer(), image.getHandle(),
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            imageBuffer.handle, regions.size(), regions.data());
@@ -1232,6 +1268,28 @@ struct CachedImage : Cache::Entry {
 struct CachedImageView : Cache::Entry {
   vk::ImageView view;
 };
+
+// A T# pitch below its width is impossible on real hardware (seen with what
+// looks like a garbage descriptor on the initial setup's time zone screen).
+// Copying with bufferRowLength < width made the NVIDIA copy engine fault
+// (Xid 39) and the GPU thread hang, so clamp it.
+static std::uint32_t sanitizePitch(const gnm::TBuffer &tbuffer) {
+  std::uint32_t pitch = tbuffer.pitch + 1u;
+  std::uint32_t width = tbuffer.width + 1u;
+  if (pitch < width) {
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1, std::memory_order::relaxed) < 8) {
+      std::fprintf(stderr,
+                   "[gpu] T# at %#llx: pitch %u < width %u (height %u, dfmt "
+                   "%u, tiling %u); using the width\n",
+                   (unsigned long long)tbuffer.address(), pitch, width,
+                   unsigned(tbuffer.height + 1u), unsigned(tbuffer.dfmt),
+                   unsigned(tbuffer.tiling_idx));
+    }
+    return width;
+  }
+  return pitch;
+}
 
 ImageViewKey ImageViewKey::createFrom(const gnm::TBuffer &tbuffer) {
   std::uint32_t width = tbuffer.width + 1u;
@@ -1276,7 +1334,7 @@ ImageViewKey ImageViewKey::createFrom(const gnm::TBuffer &tbuffer) {
               .height = height,
               .depth = depth,
           },
-      .pitch = tbuffer.pitch + 1u,
+      .pitch = sanitizePitch(tbuffer),
       .baseMipLevel = static_cast<std::uint32_t>(tbuffer.base_level),
       .mipCount = tbuffer.last_level - tbuffer.base_level + 1u,
       .baseArrayLayer = static_cast<std::uint32_t>(tbuffer.base_array),
@@ -1333,7 +1391,7 @@ ImageKey ImageKey::createFrom(const gnm::TBuffer &tbuffer) {
               .height = height,
               .depth = depth,
           },
-      .pitch = tbuffer.pitch + 1u,
+      .pitch = sanitizePitch(tbuffer),
       .baseMipLevel = static_cast<std::uint32_t>(tbuffer.base_level),
       .mipCount = tbuffer.last_level - tbuffer.base_level + 1u,
       .baseArrayLayer = 0,
@@ -1374,7 +1432,7 @@ ImageBufferKey ImageBufferKey::createFrom(const gnm::TBuffer &tbuffer) {
               .height = tbuffer.height + 1u,
               .depth = tbuffer.depth + 1u,
           },
-      .pitch = tbuffer.pitch + 1u,
+      .pitch = sanitizePitch(tbuffer),
       .baseMipLevel = static_cast<std::uint32_t>(tbuffer.base_level),
       .mipCount = tbuffer.last_level - tbuffer.base_level + 1u,
       .baseArrayLayer = static_cast<std::uint32_t>(tbuffer.base_array),

@@ -195,6 +195,7 @@ touchpad click.
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
 | `RPCSX_GPU_REBAR` | `0` keeps GPU-visible guest buffers in system RAM even when Resizable BAR exposes CPU-mappable VRAM (default: use VRAM when available). |
 | `RPCSX_GPU_SUBMIT_WAIT=1` | `Scheduler::submit()` waits for the previous submission to finish before queueing the next one (old behaviour). |
+| `RPCSX_VK_DEBUG_PRINTF=1` | With `--validate`, also enable shader `debugPrintf` (off by default: the validation layer crashes in `vkQueueSubmit2` with it). |
 | `RPCSX_GPU_ASYNC_DRAWS` | `0` waits for the GPU after every draw and dispatch instead of recycling their pooled resources once the GPU is done. |
 | `RPCSX_GPU_COPY_ON_WRITE` | `0` waits for the GPU before refreshing a guest buffer it may still read, instead of giving that range a fresh buffer. |
 | `RPCSX_GPU_BATCH_WRITEBACK` | Experimental: `1` writes rendered surfaces back to guest memory once per EOP instead of after every draw (cuts tiling traffic ~5×, but the system UI still renders wrong with it). |
@@ -297,6 +298,13 @@ Compared to upstream RPCSX:
   boot reduced from ~280k to ~57k lines).
 
 **GPU**
+- Color targets drawn with a scissor that starts at x > 0 use the surface's
+  real pitch (`CB_COLOR_PITCH`). They used the scissor's width, below the
+  image width: the copy engine faulted (NVIDIA Xid 39) and the GPU thread hung
+  on the initial setup's time zone screen. T# pitches below the width are
+  clamped too.
+- When the GPU thread stalls for 5 s, the watchdog prints the last 256 GPU
+  copies (`[copytrace]`) along with its backtrace.
 - Fixed `MemoryTableWithPayload` returning "Close" nodes (a gap between two
   areas treated as an existing area), which handed the GPU cache a destroyed
   `std::shared_ptr` and crashed `getImage`/`getBuffer` at random.
