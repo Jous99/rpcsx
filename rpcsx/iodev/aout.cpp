@@ -8,7 +8,6 @@
 #include "orbis/uio.hpp"
 #include "orbis/utils/Logs.hpp"
 #include "rx/Rc.hpp"
-#include <bits/types/struct_iovec.h>
 // #include <rx/hexdump.hpp>
 
 #define SNDCTL_DSP_RESET 0x20005000

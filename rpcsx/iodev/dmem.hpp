@@ -8,7 +8,6 @@
 #include "rx/SharedMutex.hpp"
 #include <cstdint>
 #include <rx/MemoryTable.hpp>
-#include <unistd.h>
 
 struct DmemDevice : public orbis::IoDevice {
   rx::shared_mutex mtx;

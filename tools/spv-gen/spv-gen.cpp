@@ -1,11 +1,10 @@
 #include <bit>
+#include <cstdio>
 #include <cstring>
-#include <fcntl.h>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <string>
-#include <unistd.h>
 #include <unordered_set>
 #include <vector>
 
@@ -1055,9 +1054,10 @@ protected:
 
 int main(int argc, const char *argv[]) {
   if (argc > 1) {
-    int outFd = ::open(argv[1], O_CREAT | O_RDWR | O_TRUNC, 0666);
-    ::dup2(outFd, 1);
-    ::close(outFd);
+    if (std::freopen(argv[1], "wb", stdout) == nullptr) {
+      std::perror(argv[1]);
+      return 1;
+    }
   }
 
   json coreGrammar;
@@ -1065,6 +1065,5 @@ int main(int argc, const char *argv[]) {
   std::ifstream("spirv.core.grammar.json") >> coreGrammar;
   //   std::ifstream("extinst.glsl.std.450.grammar.json") >> std450Grammar;
   generateGrammar(coreGrammar, std450Grammar);
-  std::fflush(stdout);
-  ::close(1);
+  std::fclose(stdout);
 }

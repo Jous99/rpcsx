@@ -43,3 +43,6 @@ public:
 
   virtual audio_buf_info getOSpace() { return {}; }
 };
+
+// The device that plays guest audio on this host (ALSA on Linux).
+AudioDevice *createHostAudioDevice();

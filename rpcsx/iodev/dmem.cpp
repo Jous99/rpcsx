@@ -9,13 +9,12 @@
 #include "orbis/utils/Logs.hpp"
 #include "rx/align.hpp"
 #include "rx/format.hpp"
+#include "rx/mem.hpp"
 #include "rx/watchdog.hpp"
 #include "vm.hpp"
-#include <fcntl.h>
+#include "rpcsx/host/File.hpp"
 #include <filesystem>
 #include <mutex>
-#include <sys/mman.h>
-#include <unistd.h>
 
 struct DmemFile : public orbis::File {};
 
@@ -33,7 +32,7 @@ static constexpr auto dmemSize = 0x5000000000;
 
 DmemDevice::~DmemDevice() {
   if (shmFd > 0) {
-    close(shmFd);
+    rpcsx::host::closeFile(shmFd);
   }
 
   std::filesystem::remove(rx::format("{}/dmem-{}", rx::getShmPath(), index));
@@ -74,8 +73,8 @@ orbis::ErrorCode DmemDevice::mmap(void **address, std::uint64_t len,
     return orbis::ErrorCode::NOMEM; // TODO
   }
 
-  if (::mmap(result, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_SHARED, shmFd,
-             directMemoryStart) == (void *)-1) {
+  if (rpcsx::host::mapFile(result, len, rx::mem::kProtRead | rx::mem::kProtWrite,
+                           true, shmFd, directMemoryStart) == nullptr) {
     return orbis::ErrorCode::INVAL;
   }
 
@@ -407,10 +406,11 @@ orbis::IoDevice *createDmemCharacterDevice(int index) {
   newDevice->dmemTotalSize = dmemSize;
 
   auto path = rx::format("{}/dmem-{}", rx::getShmPath(), index);
-  auto shmFd = ::open(path.c_str(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+  auto shmFd = rpcsx::host::openFile(
+      path.c_str(), rpcsx::host::kOpenReadWrite | rpcsx::host::kOpenCreate);
 
-  if (ftruncate(shmFd, dmemSize) < 0) {
-    ::close(shmFd);
+  if (shmFd < 0 || !rpcsx::host::truncateFile(shmFd, dmemSize)) {
+    std::perror(path.c_str());
     std::abort();
   }
 

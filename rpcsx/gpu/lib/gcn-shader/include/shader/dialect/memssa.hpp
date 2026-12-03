@@ -4,6 +4,7 @@
 #include "../ir/Builder.hpp"
 #include "../ir/Value.hpp"
 #include "../ir/ValueImpl.hpp"
+#include <optional>
 
 namespace shader::ir::memssa {
 enum Op {

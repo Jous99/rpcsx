@@ -21,12 +21,10 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <fcntl.h>
+#include <rpcsx/host/File.hpp>
 #include <set>
 #include <stop_token>
-#include <sys/mman.h>
 #include <thread>
-#include <unistd.h>
 
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
@@ -182,9 +180,9 @@ static vk::Context createVkContext(Device *device) {
                          VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 
   vk::getHostVisibleMemory().initHostVisible(
-      std::min(hostVisibleMemoryTotalSize / 2, 1ul * 1024 * 1024 * 1024));
+      std::min(hostVisibleMemoryTotalSize / 2, VkDeviceSize{1} * 1024 * 1024 * 1024));
   vk::getDeviceLocalMemory().initDeviceLocal(
-      std::min(localMemoryTotalSize / 4, 4ul * 1024 * 1024 * 1024));
+      std::min(localMemoryTotalSize / 4, VkDeviceSize{4} * 1024 * 1024 * 1024));
 
   vk::context = &device->vkContext;
   return result;
@@ -303,13 +301,13 @@ Device::~Device() {
 
   for (auto fd : dmemFd) {
     if (fd >= 0) {
-      ::close(fd);
+      rpcsx::host::closeFile(fd);
     }
   }
 
   for (auto &[pid, info] : processInfo) {
     if (info.vmFd >= 0) {
-      ::close(info.vmFd);
+      rpcsx::host::closeFile(info.vmFd);
     }
   }
 
@@ -343,7 +341,7 @@ void Device::start() {
       }
     }
 
-    dmemFd[i] = ::open(path.c_str(), O_RDWR, S_IRUSR | S_IWUSR);
+    dmemFd[i] = rpcsx::host::openFile(path.c_str(), rpcsx::host::kOpenReadWrite);
 
     if (dmemFd[i] < 0) {
       std::println(stderr, "failed to open dmem {}", path);
@@ -591,7 +589,8 @@ void Device::mapProcess(std::uint32_t pid, int vmId) {
   auto memory = amdgpu::RemoteMemory{vmId};
 
   std::string pidVmName = rx::format("{}/memory-{}", rx::getShmPath(), pid);
-  int memoryFd = ::open(pidVmName.c_str(), O_RDWR, S_IRUSR | S_IWUSR);
+  int memoryFd =
+      rpcsx::host::openFile(pidVmName.c_str(), rpcsx::host::kOpenReadWrite);
   process.vmFd = memoryFd;
 
   if (memoryFd < 0) {
@@ -613,10 +612,10 @@ void Device::mapProcess(std::uint32_t pid, int vmId) {
     }
 
     auto mmapResult =
-        ::mmap(memory.getPointer(slot.beginAddress()), slot.size(), gpuProt,
-               MAP_FIXED | MAP_SHARED, mapFd, devOffset);
+        rpcsx::host::mapFile(memory.getPointer(slot.beginAddress()),
+                             slot.size(), gpuProt, true, mapFd, devOffset);
 
-    if (mmapResult == MAP_FAILED) {
+    if (mmapResult == nullptr) {
       std::println(
           stderr,
           "failed to map process {} memory, address {}-{}, type {:x}, vmId {}",
@@ -698,7 +697,7 @@ void Device::unmapProcess(std::uint32_t pid) {
 
   rx::mem::reserve(reinterpret_cast<void *>(startAddress), size);
 
-  ::close(process.vmFd);
+  rpcsx::host::closeFile(process.vmFd);
   process.vmFd = -1;
   process.vmId = -1;
 }
@@ -1149,10 +1148,10 @@ void Device::mapMemory(std::uint32_t pid, std::uint64_t address,
     mapFd = dmemFd[dmemIndex];
   }
 
-  auto mmapResult = ::mmap(memory.getPointer(address), size, prot >> 4,
-                           MAP_FIXED | MAP_SHARED, mapFd, offset);
+  auto mmapResult = rpcsx::host::mapFile(memory.getPointer(address), size,
+                                         prot >> 4, true, mapFd, offset);
 
-  if (mmapResult == MAP_FAILED) {
+  if (mmapResult == nullptr) {
     perror("::mmap");
 
     rx::mem::printStats();

@@ -6,7 +6,7 @@
 #include "orbis/uio.hpp"
 #include "orbis/utils/Logs.hpp"
 #include <span>
-#include <unistd.h>
+#include "rpcsx/host/File.hpp"
 
 struct ConsoleFile : orbis::File {};
 struct ConsoleDevice : orbis::IoDevice {
@@ -33,7 +33,7 @@ static orbis::ErrorCode console_read(orbis::File *file, orbis::Uio *uio,
   auto dev = dynamic_cast<ConsoleDevice *>(file->device.get());
 
   for (auto vec : std::span(uio->iov, uio->iovcnt)) {
-    auto result = ::read(dev->inputFd, vec.base, vec.len);
+    auto result = rpcsx::host::readFile(dev->inputFd, vec.base, vec.len);
 
     if (result < 0) {
       return orbis::ErrorCode::IO;
@@ -52,8 +52,8 @@ static orbis::ErrorCode console_write(orbis::File *file, orbis::Uio *uio,
   for (auto vec : std::span(uio->iov, uio->iovcnt)) {
     uio->offset += vec.len;
 
-    ::write(dev->outputFd, vec.base, vec.len);
-    ::write(2, vec.base, vec.len);
+    rpcsx::host::writeFile(dev->outputFd, vec.base, vec.len);
+    rpcsx::host::writeFile(2, vec.base, vec.len);
   }
   return {};
 }

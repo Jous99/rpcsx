@@ -102,7 +102,9 @@ void vfs::addDevice(std::string name, orbis::IoDevice *device) {
 
 std::pair<rx::Ref<orbis::IoDevice>, std::string>
 vfs::get(const std::filesystem::path &guestPath) {
-  std::string normalPath = std::filesystem::path(guestPath).lexically_normal();
+  // Guest paths always use "/", whatever the host separator is.
+  std::string normalPath =
+      std::filesystem::path(guestPath).lexically_normal().generic_string();
   std::string_view path = normalPath;
   rx::Ref<orbis::IoDevice> device;
 
@@ -144,7 +146,8 @@ vfs::get(const std::filesystem::path &guestPath) {
 
 orbis::SysResult vfs::mount(const std::filesystem::path &guestPath,
                             orbis::IoDevice *dev) {
-  auto mp = guestPath.lexically_normal().string();
+  // Same form as vfs::get looks up: "/"-separated on every host.
+  auto mp = guestPath.lexically_normal().generic_string();
   if (!mp.ends_with("/")) {
     mp += "/";
   }

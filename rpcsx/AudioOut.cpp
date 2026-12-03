@@ -3,23 +3,29 @@
 #include "rx/mem.hpp"
 #include "rx/watchdog.hpp"
 #include <atomic>
+#include "rpcsx/host/File.hpp"
 #include <chrono>
-#include <fcntl.h>
+#include <cstdio>
 #include <mutex>
 #include <orbis/evf.hpp>
 #include <orbis/utils/Logs.hpp>
-#include <sox.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
+// Guest audio is played with libsox where the build has it. Without it the
+// channels are drained at the playback rate and the audio is dropped.
+// TODO(windows-port): play it through WASAPI.
+#ifdef RPCSX_HAS_SOX
+#include <sox.h>
+#endif
+
 AudioOut::AudioOut() {
+#ifdef RPCSX_HAS_SOX
   if (sox_init() != SOX_SUCCESS) {
     ORBIS_LOG_FATAL("Failed to initialize sox");
     std::abort();
   }
+#endif
 }
 
 AudioOut::~AudioOut() {
@@ -27,7 +33,9 @@ AudioOut::~AudioOut() {
   for (auto &thread : threads) {
     thread.join();
   }
+#ifdef RPCSX_HAS_SOX
   sox_quit();
+#endif
 }
 
 void AudioOut::start() {
@@ -48,40 +56,34 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
       rx::getShmGuestPath(rx::format("shm_{}_{}_A", info.channel, info.port))
           .string());
 
-  int controlFd = ::open(control_shm_name, O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
-  if (controlFd == -1) {
-    perror("shm_open");
-    std::abort();
-  }
+  auto openShm = [](const char *path, std::int64_t &size) {
+    int fd = rpcsx::host::openFile(
+        path, rpcsx::host::kOpenReadWrite | rpcsx::host::kOpenCreate);
+    if (fd == -1) {
+      std::perror(path);
+      std::abort();
+    }
 
-  struct stat controlStat;
-  if (::fstat(controlFd, &controlStat)) {
-    perror("fstat");
-    std::abort();
-  }
+    size = rpcsx::host::fileSize(fd);
+    if (size < 0) {
+      std::perror(path);
+      std::abort();
+    }
 
-  auto controlPtr = reinterpret_cast<std::uint8_t *>(
-      rx::mem::map(nullptr, controlStat.st_size, PROT_READ | PROT_WRITE,
-                   MAP_SHARED, controlFd));
-  if (controlPtr == MAP_FAILED) {
-    perror("mmap");
-    std::abort();
-  }
+    auto address = rpcsx::host::mapFile(
+        nullptr, size, rx::mem::kProtRead | rx::mem::kProtWrite, true, fd, 0);
+    if (address == nullptr) {
+      std::perror(path);
+      std::abort();
+    }
 
-  int bufferFd = ::open(audio_shm_name, O_RDWR | O_CREAT, S_IRUSR | S_IWUSR);
-  if (bufferFd == -1) {
-    perror("open");
-    std::abort();
-  }
+    return std::pair{fd, static_cast<std::uint8_t *>(address)};
+  };
 
-  struct stat bufferStat;
-  if (::fstat(bufferFd, &bufferStat)) {
-    perror("fstat");
-    std::abort();
-  }
-
-  auto audioBuffer = ::mmap(NULL, bufferStat.st_size, PROT_READ | PROT_WRITE,
-                            MAP_SHARED, bufferFd, 0);
+  std::int64_t controlSize;
+  std::int64_t bufferSize;
+  auto [controlFd, controlPtr] = openShm(control_shm_name, controlSize);
+  auto [bufferFd, audioBuffer] = openShm(audio_shm_name, bufferSize);
   auto bitPattern = 1u << info.port;
 
   auto portOffset = 32 + 0x94 * info.port * 4;
@@ -98,8 +100,8 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
 
   unsigned inChannels = 2;
   unsigned inSamples = params->sampleLength;
-  sox_rate_t sampleRate = 48000; // probably there is no point to parse
-                                 // frequency, because it's always 48000
+  unsigned sampleRate = 48000; // probably there is no point to parse
+                               // frequency, because it's always 48000
   if (params->formatChannels == 2 && !params->formatIsFloat) {
     inChannels = 1;
     ORBIS_LOG_NOTICE(
@@ -140,8 +142,9 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
     ORBIS_LOG_ERROR("AudioOut: unknown format type");
   }
 
+#ifdef RPCSX_HAS_SOX
   sox_signalinfo_t out_si = {
-      .rate = sampleRate,
+      .rate = static_cast<sox_rate_t>(sampleRate),
       .channels = inChannels,
       .precision = SOX_SAMPLE_PRECISION,
   };
@@ -161,6 +164,11 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
 
   std::size_t clips = 0;
   SOX_SAMPLE_LOCALS;
+#else
+  auto period = std::chrono::microseconds(std::uint64_t{inSamples} * 1'000'000 /
+                                          sampleRate);
+  auto nextPeriod = std::chrono::steady_clock::now();
+#endif
 
   while (!exit.load(std::memory_order::relaxed)) {
     if (params->control == 0) {
@@ -168,6 +176,7 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
       continue;
     }
 
+#ifdef RPCSX_HAS_SOX
     if (!params->formatIsFloat) {
       auto data = reinterpret_cast<const std::int16_t *>(audioBuffer);
       for (std::size_t i = 0; i < samples.size(); i++) {
@@ -183,6 +192,11 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
     if (sox_write(output, samples.data(), samples.size()) != samples.size()) {
       ORBIS_LOG_ERROR("AudioOut: sox_write failed");
     }
+#else
+    // Hand the buffer back at the rate the hardware would consume it.
+    nextPeriod += period;
+    std::this_thread::sleep_until(nextPeriod);
+#endif
 
     // set zero to freeing audiooutput
     params->control = 0;
@@ -191,11 +205,13 @@ void AudioOut::channelEntry(AudioOutChannelInfo info) {
     info.evf->set(bitPattern);
   }
 
+#ifdef RPCSX_HAS_SOX
   sox_close(output);
+#endif
 
-  ::munmap(audioBuffer, bufferStat.st_size);
-  ::munmap(controlPtr, controlStat.st_size);
+  rpcsx::host::unmapFile(audioBuffer, bufferSize);
+  rpcsx::host::unmapFile(controlPtr, controlSize);
 
-  ::close(controlFd);
-  ::close(bufferFd);
+  rpcsx::host::closeFile(controlFd);
+  rpcsx::host::closeFile(bufferFd);
 }

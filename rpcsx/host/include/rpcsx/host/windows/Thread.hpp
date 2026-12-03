@@ -27,6 +27,36 @@ inline bool interruptProcess(std::int64_t hostPid, int value) {
   return false;
 }
 
+inline std::int64_t currentThreadId() { return GetCurrentThreadId(); }
+inline std::int64_t currentProcessId() { return GetCurrentProcessId(); }
+
+inline ThreadHandle currentThreadHandle() {
+  // GetCurrentThread() only names the calling thread, so open a real handle.
+  // It stays open for the life of the thread.
+  return OpenThread(THREAD_ALL_ACCESS, FALSE, GetCurrentThreadId());
+}
+
+inline bool setThreadName(ThreadHandle thread, const char *name) {
+  wchar_t wideName[64];
+  if (MultiByteToWideChar(CP_UTF8, 0, name, -1, wideName, 64) <= 0) {
+    return false;
+  }
+  return SUCCEEDED(SetThreadDescription(static_cast<HANDLE>(thread), wideName));
+}
+
+inline void setCurrentThreadName(const char *name) {
+  setThreadName(GetCurrentThread(), name);
+}
+
+inline std::int64_t forkProcess() {
+  // TODO(windows-port): guest processes need the multi-process design
+  // (CreateProcess and a shared kernel heap), milestone 3 in README.md.
+  std::fprintf(stderr, "rpcsx: creating guest processes is not implemented "
+                       "on Windows yet\n");
+  errno = ENOSYS;
+  return -1;
+}
+
 inline unsigned hostCpuCount() {
   return static_cast<unsigned>(GetActiveProcessorCount(ALL_PROCESSOR_GROUPS));
 }

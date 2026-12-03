@@ -15,13 +15,11 @@
 #include <cassert>
 #include <cstdint>
 #include <cstring>
-#include <fcntl.h>
+#include "rpcsx/host/File.hpp"
 #include <mutex>
 #include <rx/MemoryTable.hpp>
 #include <rx/align.hpp>
 #include <rx/mem.hpp>
-#include <sys/mman.h>
-#include <unistd.h>
 
 static std::mutex g_mtx;
 
@@ -676,7 +674,9 @@ static void reserve(std::uint64_t startAddress, std::uint64_t endAddress) {
 void vm::fork(std::uint64_t pid) {
   auto shmPath = rx::format("{}/memory-{}", rx::getShmPath(), pid);
   gMemoryShm =
-      ::open(shmPath.c_str(), O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR);
+      rpcsx::host::openFile(shmPath.c_str(), rpcsx::host::kOpenReadWrite |
+                                                 rpcsx::host::kOpenCreate |
+                                                 rpcsx::host::kOpenTruncate);
 
   (void)g_mtx.try_lock();
   g_mtx.unlock(); // release mutex
@@ -686,7 +686,7 @@ void vm::fork(std::uint64_t pid) {
     std::abort();
   }
 
-  if (::ftruncate64(gMemoryShm, kMemorySize) < 0) {
+  if (!rpcsx::host::truncateFile(gMemoryShm, kMemorySize)) {
     std::println(stderr, "Memory: failed to allocate {}", shmPath);
     std::abort();
   }
@@ -701,19 +701,21 @@ void vm::fork(std::uint64_t pid) {
     }
 
     if (prot & kMapProtCpuAll) {
-      auto mapping = rx::mem::map(nullptr, kPageSize, PROT_WRITE, MAP_SHARED,
-                                  gMemoryShm, address - kMinAddress);
-      assert(mapping != MAP_FAILED);
+      auto mapping =
+          rpcsx::host::mapFile(nullptr, kPageSize, rx::mem::kProtWrite, true,
+                               gMemoryShm, address - kMinAddress);
+      assert(mapping != nullptr);
 
-      rx::mem::protect(reinterpret_cast<void *>(address), kPageSize, PROT_READ);
+      rx::mem::protect(reinterpret_cast<void *>(address), kPageSize,
+                       rx::mem::kProtRead);
       std::memcpy(mapping, reinterpret_cast<void *>(address), kPageSize);
-      rx::mem::unmap(mapping, kPageSize);
+      rpcsx::host::unmapFile(mapping, kPageSize);
       rx::mem::unmap(reinterpret_cast<void *>(address), kPageSize);
 
-      mapping = rx::mem::map(reinterpret_cast<void *>(address), kPageSize,
-                             prot & kMapProtCpuAll, MAP_FIXED | MAP_SHARED,
-                             gMemoryShm, address - kMinAddress);
-      assert(mapping != MAP_FAILED);
+      mapping = rpcsx::host::mapFile(reinterpret_cast<void *>(address),
+                                     kPageSize, prot & kMapProtCpuAll, true,
+                                     gMemoryShm, address - kMinAddress);
+      assert(mapping != nullptr);
     }
 
     // TODO: copy gpu memory?
@@ -725,10 +727,10 @@ void vm::reset() {
 
   rx::mem::unmap(reinterpret_cast<void *>(kMinAddress),
                  kMaxAddress - kMinAddress);
-  if (::ftruncate64(gMemoryShm, 0) < 0) {
+  if (!rpcsx::host::truncateFile(gMemoryShm, 0)) {
     std::abort();
   }
-  if (::ftruncate64(gMemoryShm, kMemorySize) < 0) {
+  if (!rpcsx::host::truncateFile(gMemoryShm, kMemorySize)) {
     std::abort();
   }
 
@@ -742,14 +744,16 @@ void vm::initialize(std::uint64_t pid) {
   auto shmPath = rx::format("{}/memory-{}", rx::getShmPath(), pid);
 
   gMemoryShm =
-      ::open(shmPath.c_str(), O_CREAT | O_RDWR | O_TRUNC, S_IRUSR | S_IWUSR);
+      rpcsx::host::openFile(shmPath.c_str(), rpcsx::host::kOpenReadWrite |
+                                                 rpcsx::host::kOpenCreate |
+                                                 rpcsx::host::kOpenTruncate);
 
   if (gMemoryShm == -1) {
     std::println(stderr, "Memory: failed to open {}", shmPath);
     std::abort();
   }
 
-  if (::ftruncate64(gMemoryShm, kMemorySize) < 0) {
+  if (!rpcsx::host::truncateFile(gMemoryShm, kMemorySize)) {
     std::println(stderr, "Memory: failed to allocate {}", shmPath);
     std::abort();
   }
@@ -762,7 +766,7 @@ void vm::initialize(std::uint64_t pid) {
 
 void vm::deinitialize() {
   std::println("Memory: shutdown");
-  ::close(gMemoryShm);
+  rpcsx::host::closeFile(gMemoryShm);
   gMemoryShm = -1;
 
   for (auto &block : gBlocks) {
@@ -784,7 +788,7 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
   if (len == 0) {
     // An empty range corrupts the area table (MemoryTable::map requires
     // begin < end); fail like FreeBSD mmap does with EINVAL.
-    return MAP_FAILED;
+    return rx::mem::kMapFailed;
   }
 
   len = rx::alignUp(len, kPageSize);
@@ -830,7 +834,7 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
       std::println(stderr,
                    "Memory error: fixed mapping with wrong address {:x} pages",
                    address);
-      return MAP_FAILED;
+      return rx::mem::kMapFailed;
     }
   } else if (hitAddress != 0) {
     auto blockIndex = hitAddress >> kBlockShift;
@@ -916,7 +920,7 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
     std::println(stderr,
                  "Memory error: no free memory left for mapping of {} pages",
                  pagesCount);
-    return MAP_FAILED;
+    return rx::mem::kMapFailed;
   }
 
   if (address & (alignment - 1)) {
@@ -929,7 +933,6 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
     std::abort();
   }
 
-  int realFlags = MAP_FIXED | MAP_SHARED;
   bool isAnon = (flags & kMapFlagAnonymous) == kMapFlagAnonymous;
   bool isShared = (flags & kMapFlagShared) == kMapFlagShared;
   flags &= ~(kMapFlagFixed | kMapFlagAnonymous | kMapFlagShared);
@@ -987,18 +990,21 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
     return reinterpret_cast<void *>(address);
   }
 
-  auto result = rx::mem::map(reinterpret_cast<void *>(address), len,
-                             prot & kMapProtCpuAll, realFlags, gMemoryShm,
-                             address - kMinAddress);
+  auto result = rpcsx::host::mapFile(reinterpret_cast<void *>(address), len,
+                                     prot & kMapProtCpuAll, true, gMemoryShm,
+                                     address - kMinAddress);
+  if (result == nullptr) {
+    return rx::mem::kMapFailed;
+  }
 
-  if (result != MAP_FAILED && isAnon) {
-    bool needReprotect = (prot & PROT_WRITE) == 0;
+  if (isAnon) {
+    bool needReprotect = (prot & rx::mem::kProtWrite) == 0;
     if (needReprotect) {
-      ::mprotect(result, len, PROT_WRITE);
+      rx::mem::protect(result, len, rx::mem::kProtWrite);
     }
     std::memset(result, 0, len);
     if (needReprotect) {
-      ::mprotect(result, len, prot & kMapProtCpuAll);
+      rx::mem::protect(result, len, prot & kMapProtCpuAll);
     }
   }
 
@@ -1084,8 +1090,8 @@ bool vm::protect(void *addr, std::uint64_t size, std::int32_t prot) {
   } else if (prot >> 4) {
     std::println(stderr, "ignoring mapping {:x}-{:x}", address, address + size);
   }
-  return ::mprotect(std::bit_cast<void *>(address), size,
-                    prot & kMapProtCpuAll) == 0;
+  return rx::mem::protect(std::bit_cast<void *>(address), size,
+                          prot & kMapProtCpuAll);
 }
 
 static std::int32_t getPageProtectionImpl(std::uint64_t address) {

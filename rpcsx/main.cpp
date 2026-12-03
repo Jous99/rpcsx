@@ -1,4 +1,4 @@
-#include "audio/AlsaDevice.hpp"
+#include "audio/AudioDevice.hpp"
 #include "backtrace.hpp"
 #include "gpu/DeviceCtl.hpp"
 #include "io-device.hpp"
@@ -24,8 +24,9 @@
 #include <rx/align.hpp>
 #include <rx/hexdump.hpp>
 
-#include <elf.h>
-#include <linux/prctl.h>
+#include "elf.hpp"
+#include "rpcsx/host/File.hpp"
+#include "rpcsx/host/Thread.hpp"
 
 #include <orbis/KernelAllocator.hpp>
 #include <orbis/KernelContext.hpp>
@@ -38,11 +39,6 @@
 #include <orbis/thread/ProcessOps.hpp>
 #include <orbis/thread/Thread.hpp>
 
-#include <fcntl.h>
-#include <pthread.h>
-#include <sys/mman.h>
-#include <sys/prctl.h>
-#include <ucontext.h>
 
 #include <atomic>
 #include <csignal>
@@ -50,219 +46,7 @@
 #include <cstdint>
 #include <filesystem>
 
-static int g_gpuPid;
-extern bool allowMonoDebug;
-
-__attribute__((no_stack_protector)) static void
-handle_signal(int sig, siginfo_t *info, void *ucontext) {
-  if (auto hostFs = _readgsbase_u64()) {
-    _writefsbase_u64(hostFs);
-  }
-
-  auto signalAddress = reinterpret_cast<std::uintptr_t>(info->si_addr);
-
-  if (orbis::g_currentThread != nullptr &&
-      orbis::g_currentThread->tproc->vmId >= 0 && sig == SIGSEGV &&
-      signalAddress >= orbis::kMinAddress &&
-      signalAddress < orbis::kMaxAddress) {
-    auto vmid = orbis::g_currentThread->tproc->vmId;
-    bool isWrite =
-        rpcsx::host::isWriteFault(*rpcsx::host::nativeContext(ucontext));
-    auto origVmProt = vm::getPageProtection(signalAddress);
-    int prot = 0;
-    auto page = signalAddress / rx::mem::pageSize;
-
-    if (origVmProt & vm::kMapProtCpuRead) {
-      prot |= PROT_READ;
-    }
-    if (origVmProt & vm::kMapProtCpuWrite) {
-      prot |= PROT_WRITE;
-    }
-    if (origVmProt & vm::kMapProtCpuExec) {
-      prot |= PROT_EXEC;
-    }
-
-    auto gpuDevice = amdgpu::DeviceCtl{orbis::g_context->gpuDevice};
-
-    if (gpuDevice && (prot & (isWrite ? PROT_WRITE : PROT_READ)) != 0) {
-      auto &gpuContext = gpuDevice.getContext();
-      while (true) {
-        auto flags =
-            gpuContext.cachePages[vmid][page].load(std::memory_order::relaxed);
-
-        if ((flags & amdgpu::kPageReadWriteLock) != 0) {
-          if ((flags & amdgpu::kPageLazyLock) != 0) {
-            if (std::uint32_t gpuCommand = 0;
-                !gpuContext.gpuCacheCommand[vmid].compare_exchange_weak(
-                    gpuCommand, page)) {
-              continue;
-            }
-
-            gpuContext.gpuCacheCommandIdle.fetch_add(
-                1, std::memory_order::release);
-            gpuContext.gpuCacheCommandIdle.notify_all();
-
-            while (!gpuContext.cachePages[vmid][page].compare_exchange_weak(
-                flags, flags & ~amdgpu::kPageLazyLock,
-                std::memory_order::relaxed)) {
-            }
-          }
-          continue;
-        }
-
-        if ((flags & amdgpu::kPageWriteWatch) == 0) {
-          break;
-        }
-
-        if (!isWrite) {
-          prot &= ~PROT_WRITE;
-          break;
-        }
-
-        if (gpuContext.cachePages[vmid][page].compare_exchange_weak(
-                flags, amdgpu::kPageInvalidated, std::memory_order::relaxed)) {
-          break;
-        }
-      }
-
-      if (::mprotect((void *)(page * rx::mem::pageSize), rx::mem::pageSize,
-                     prot)) {
-        std::perror("cache reprotection error");
-        std::abort();
-      }
-
-      _writefsbase_u64(orbis::g_currentThread->fsBase);
-      return;
-    }
-
-    std::fprintf(stderr, "SIGSEGV, address %lx, access %s, prot %s\n",
-                 signalAddress, isWrite ? "write" : "read",
-                 vm::mapProtToString(origVmProt).c_str());
-  }
-
-  if (orbis::g_currentThread != nullptr) {
-    orbis::g_currentThread->tproc->exitStatus = sig;
-    orbis::g_currentThread->tproc->event.emit(orbis::kEvFiltProc,
-                                              orbis::kNoteExit, sig);
-  }
-
-  if (g_gpuPid > 0) {
-    // stop gpu thread
-    // ::kill(g_gpuPid, SIGINT);
-  }
-
-  allowMonoDebug = true;
-  if (sig != SIGINT) {
-    char buf[128] = "";
-    int len = snprintf(buf, sizeof(buf), " [%s] %u: Signal %u, address=%p\n",
-                       orbis::g_currentThread ? "guest" : "host",
-                       orbis::g_currentThread ? orbis::g_currentThread->tid
-                                              : ::gettid(),
-                       sig, info->si_addr);
-    write(2, buf, len);
-
-    if (std::size_t printed =
-            rx::printAddressLocation(buf, sizeof(buf), orbis::g_currentThread,
-                                     (std::uint64_t)info->si_addr)) {
-      printed += std::snprintf(buf + printed, sizeof(buf) - printed, "\n");
-      write(2, buf, printed);
-    }
-
-    if (orbis::g_currentThread) {
-      rx::printStackTrace(rpcsx::host::nativeContext(ucontext),
-                          orbis::g_currentThread, 2);
-    } else {
-      rx::printStackTrace(rpcsx::host::nativeContext(ucontext), 2);
-    }
-
-    if (orbis::g_currentThread != nullptr) {
-      auto toGuestSigno = [](int sig) -> std::optional<orbis::Signal> {
-        switch (sig) {
-        case SIGSEGV:
-          return orbis::kSigSegv;
-
-        case SIGBUS:
-          return orbis::kSigBus;
-
-        case SIGFPE:
-          return orbis::kSigFpe;
-
-        default:
-          return std::nullopt;
-        }
-      };
-
-      if (auto guestSigno = toGuestSigno(sig)) {
-        auto context = rpcsx::host::nativeContext(ucontext);
-        bool inGuestCode =
-            rpcsx::host::readRegister(context, orbis::RegisterId::rip) <
-            orbis::kMaxAddress;
-
-        if (inGuestCode) {
-          if (rx::thread::invokeSignalHandler(orbis::g_currentThread,
-                                              *guestSigno, context)) {
-            return;
-          }
-        }
-      }
-    }
-  }
-
-  struct sigaction act{};
-  sigset_t mask;
-  sigemptyset(&mask);
-
-  act.sa_handler = SIG_DFL;
-  act.sa_flags = SA_SIGINFO | SA_ONSTACK;
-  act.sa_mask = mask;
-
-  if (sigaction(sig, &act, NULL)) {
-    perror("Error sigaction:");
-    std::exit(-1);
-  }
-
-  if (sig == SIGINT) {
-    std::raise(SIGINT);
-  }
-}
-
-void setupSigHandlers() {
-  rx::thread::setupSignalStack();
-
-  struct sigaction act{};
-  act.sa_sigaction = handle_signal;
-  act.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
-
-  if (sigaction(SIGSYS, &act, NULL)) {
-    perror("Error sigaction:");
-    exit(-1);
-  }
-
-  if (sigaction(SIGILL, &act, NULL)) {
-    perror("Error sigaction:");
-    exit(-1);
-  }
-
-  if (sigaction(SIGSEGV, &act, NULL)) {
-    perror("Error sigaction:");
-    exit(-1);
-  }
-
-  if (sigaction(SIGBUS, &act, NULL)) {
-    perror("Error sigaction:");
-    exit(-1);
-  }
-
-  if (sigaction(SIGABRT, &act, NULL)) {
-    perror("Error sigaction:");
-    exit(-1);
-  }
-
-  if (sigaction(SIGFPE, &act, NULL)) {
-    perror("Error sigaction:");
-    exit(-1);
-  }
-}
+#include "fault.hpp"
 
 struct StackWriter {
   std::uint64_t address;
@@ -300,12 +84,29 @@ static const char *getSyscallName(orbis::Thread *thread, int sysno) {
 
   return orbis::getSysentName(sysvec->table[sysno].call);
 }
+// Keeps one syscall trace line together when several guest threads trace.
+static void lockStderr() {
+#ifdef _WIN32
+  _lock_file(stderr);
+#else
+  flockfile(stderr);
+#endif
+}
+
+static void unlockStderr() {
+#ifdef _WIN32
+  _unlock_file(stderr);
+#else
+  funlockfile(stderr);
+#endif
+}
+
 static void onSysEnter(orbis::Thread *thread, int id, uint64_t *args,
                        int argsCount) {
   if (!g_traceSyscalls) {
     return;
   }
-  flockfile(stderr);
+  lockStderr();
   std::fprintf(stderr, "   [%u] ", thread->tid);
 
   if (auto name = getSyscallName(thread, id)) {
@@ -323,7 +124,7 @@ static void onSysEnter(orbis::Thread *thread, int id, uint64_t *args,
   }
 
   std::fprintf(stderr, ")\n");
-  funlockfile(stderr);
+  unlockStderr();
 }
 
 static void onSysExit(orbis::Thread *thread, int id, uint64_t *args,
@@ -332,7 +133,7 @@ static void onSysExit(orbis::Thread *thread, int id, uint64_t *args,
     return;
   }
 
-  flockfile(stderr);
+  lockStderr();
   std::fprintf(stderr, "%c: [%u] ", result.isError() ? 'E' : 'S', thread->tid);
 
   if (auto name = getSyscallName(thread, id)) {
@@ -355,7 +156,7 @@ static void onSysExit(orbis::Thread *thread, int id, uint64_t *args,
   if (result.isError()) {
     thread->where();
   }
-  funlockfile(stderr);
+  unlockStderr();
 }
 
 static void guestInitDev() {
@@ -365,13 +166,17 @@ static void guestInitDev() {
   auto dce = createDceCharacterDevice();
   orbis::g_context->dceDevice = dce;
 
-  auto ttyFd = ::open("tty.txt", O_CREAT | O_TRUNC | O_WRONLY, 0666);
-  auto consoleDev = createConsoleCharacterDevice(STDIN_FILENO, ttyFd);
+  auto ttyFd = rpcsx::host::openFile("tty.txt",
+                                     rpcsx::host::kOpenWriteOnly |
+                                         rpcsx::host::kOpenCreate |
+                                         rpcsx::host::kOpenTruncate,
+                                     0666);
+  auto consoleDev = createConsoleCharacterDevice(0 /* stdin */, ttyFd);
   auto mbus = static_cast<MBusDevice *>(createMBusCharacterDevice());
   auto mbusAv = static_cast<MBusAVDevice *>(createMBusAVCharacterDevice());
 
   // FIXME: make it configurable
-  auto defaultAudioDevice = orbis::knew<AlsaDevice>();
+  auto defaultAudioDevice = createHostAudioDevice();
   auto nullAudioDevice = orbis::knew<AudioDevice>();
 
   auto hdmiAudioDevice = defaultAudioDevice;
@@ -709,8 +514,9 @@ ExecEnv guestCreateExecEnv(orbis::Thread *mainThread,
     for (auto sym : libkernel->symbols) {
       if (sym.id == 0xd2f4e7e480cc53d0) {
         auto address = (uint64_t)libkernel->base + sym.address;
-        ::mprotect((void *)rx::alignDown(address, 0x1000),
-                   rx::alignUp(sym.size + sym.address, 0x1000), PROT_WRITE);
+        rx::mem::protect((void *)rx::alignDown(address, 0x1000),
+                         rx::alignUp(sym.size + sym.address, 0x1000),
+                         rx::mem::kProtWrite);
         std::println("patching sceKernelGetMainSocId");
         struct GetMainSocId : Xbyak::CodeGenerator {
           GetMainSocId(std::uint64_t address, std::uint64_t size)
@@ -720,9 +526,9 @@ ExecEnv guestCreateExecEnv(orbis::Thread *mainThread,
           }
         } gen{address, sym.size};
 
-        ::mprotect((void *)rx::alignDown(address, 0x1000),
-                   rx::alignUp(sym.size + sym.address, 0x1000),
-                   PROT_READ | PROT_EXEC);
+        rx::mem::protect((void *)rx::alignDown(address, 0x1000),
+                         rx::alignUp(sym.size + sym.address, 0x1000),
+                         rx::mem::kProtRead | rx::mem::kProtExec);
         break;
       }
     }
@@ -783,7 +589,12 @@ static orbis::SysResult launchDaemon(orbis::Thread *thread, std::string path,
   auto flag = orbis::knew<std::atomic<bool>>();
   *flag = false;
 
-  int hostPid = ::fork();
+  auto hostPid = rpcsx::host::forkProcess();
+
+  if (hostPid < 0) {
+    orbis::kfree(flag, sizeof(*flag));
+    return orbis::ErrorCode::NOSYS;
+  }
 
   if (hostPid) {
     while (*flag == false) {
@@ -796,13 +607,10 @@ static orbis::SysResult launchDaemon(orbis::Thread *thread, std::string path,
   }
 
   auto process = orbis::createProcess(thread->tproc, childPid);
-  auto logFd = ::open(("log-" + std::to_string(childPid) + ".txt").c_str(),
-                      O_CREAT | O_TRUNC | O_WRONLY, 0666);
+  rpcsx::host::redirectStandardOutput(
+      ("log-" + std::to_string(childPid) + ".txt").c_str());
 
-  dup2(logFd, 1);
-  dup2(logFd, 2);
-
-  process->hostPid = ::getpid();
+  process->hostPid = rpcsx::host::currentProcessId();
   process->sysent = thread->tproc->sysent;
   process->onSysEnter = thread->tproc->onSysEnter;
   process->onSysExit = thread->tproc->onSysExit;
@@ -813,10 +621,10 @@ static orbis::SysResult launchDaemon(orbis::Thread *thread, std::string path,
       .unk0 = 0x380000000000000f,
       .caps =
           {
-              -1ul,
-              -1ul,
-              -1ul,
-              -1ul,
+              ~0ull,
+              ~0ull,
+              ~0ull,
+              ~0ull,
           },
       .attrs =
           {
@@ -835,8 +643,8 @@ static orbis::SysResult launchDaemon(orbis::Thread *thread, std::string path,
   *flag = true;
 
   auto newThread = orbis::createThread(process, path);
-  newThread->hostTid = ::gettid();
-  newThread->nativeHandle = pthread_self();
+  newThread->hostTid = rpcsx::host::currentThreadId();
+  newThread->nativeHandle = rpcsx::host::currentThreadHandle();
   newThread->context = thread->context;
   newThread->fsBase = thread->fsBase;
 
@@ -877,7 +685,7 @@ static orbis::SysResult launchDaemon(orbis::Thread *thread, std::string path,
   thread->tproc->event.emit(orbis::kEvFiltProc, orbis::kNoteExec);
 
   thread->handle = std::thread([&] {
-    thread->hostTid = ::gettid();
+    thread->hostTid = rpcsx::host::currentThreadId();
     rx::thread::initialize();
     rx::thread::setupSignalStack();
     rx::thread::setupThisThread();
@@ -1098,14 +906,14 @@ int main(int argc, const char *argv[]) {
   // vm::printHostStats();
   orbis::allocatePid();
   auto initProcess = orbis::createProcess(nullptr, asRoot ? 1 : 10);
-  // pthread_setname_np(pthread_self(), "10.MAINTHREAD");
+  // pthread_setname_np(rpcsx::host::currentThreadHandle(), "10.MAINTHREAD");
 
   int status = 0;
 
   initProcess->onSysEnter = onSysEnter;
   initProcess->onSysExit = onSysExit;
   initProcess->ops = &rx::procOpsTable;
-  initProcess->hostPid = ::getpid();
+  initProcess->hostPid = rpcsx::host::currentProcessId();
   initProcess->appInfo = {{
       .unk4 = (isSystem ? orbis::slong(0x80000000'00000000) : 0),
   }};
@@ -1124,7 +932,7 @@ int main(int argc, const char *argv[]) {
           .flags = 0,
           .item =
               {
-                  .total = 2ul * 1024 * 1024 * 1024,
+                  .total = 2ull * 1024 * 1024 * 1024,
               },
       },
       {
@@ -1133,7 +941,7 @@ int main(int argc, const char *argv[]) {
           .item =
               {
                   // vmem - reserved space for stack
-                  .total = 2ul * 1024 * 1024 * 1024 - (64 * 1024 * 1024),
+                  .total = 2ull * 1024 * 1024 * 1024 - (64 * 1024 * 1024),
               },
       },
       {
@@ -1205,10 +1013,10 @@ int main(int argc, const char *argv[]) {
     initProcess->authInfo = {.unk0 = 0x380000000000000f,
                              .caps =
                                  {
-                                     -1ul,
-                                     -1ul,
-                                     -1ul,
-                                     -1ul,
+                                     ~0ull,
+                                     ~0ull,
+                                     ~0ull,
+                                     ~0ull,
                                  },
                              .attrs =
                                  {
@@ -1218,13 +1026,13 @@ int main(int argc, const char *argv[]) {
                                      0xF0000000FFFF4000,
                                  },
                              .ucred = {
-                                 -1ul,
-                                 -1ul,
+                                 ~0ull,
+                                 ~0ull,
                                  0x3800000000000022,
-                                 -1ul,
-                                 (1ul << 0x3a),
-                                 -1ul,
-                                 -1ul,
+                                 ~0ull,
+                                 (1ull << 0x3a),
+                                 ~0ull,
+                                 ~0ull,
                              }};
     initProcess->budgetProcessType = orbis::Budget::ProcessType::System;
     initProcess->isInSandbox = false;
@@ -1253,8 +1061,8 @@ int main(int argc, const char *argv[]) {
   }
 
   auto mainThread = orbis::createThread(initProcess, "");
-  mainThread->hostTid = ::gettid();
-  mainThread->nativeHandle = pthread_self();
+  mainThread->hostTid = rpcsx::host::currentThreadId();
+  mainThread->nativeHandle = rpcsx::host::currentThreadHandle();
   orbis::g_currentThread = mainThread;
 
   if (!isSystem && !vfs::exists(guestArgv[0], mainThread) &&
@@ -1265,8 +1073,9 @@ int main(int argc, const char *argv[]) {
     }
 
     vfs::mount("/app0",
-               createHostIoDevice(filePath.parent_path().c_str(), "/app0"));
-    guestArgv[0] = "/app0" / filePath.filename();
+               createHostIoDevice(filePath.parent_path().string().c_str(), "/app0"));
+    guestArgv[0] = (std::filesystem::path("/app0") / filePath.filename())
+                       .generic_string();
   }
 
   auto executableModule = rx::linker::loadModuleFile(guestArgv[0], mainThread);
@@ -1280,8 +1089,7 @@ int main(int argc, const char *argv[]) {
   initProcess->processParam = executableModule->processParam;
   initProcess->processParamSize = executableModule->processParamSize;
 
-  if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
-            (void *)0x100'0000'0000, ~0ull - 0x100'0000'0000, nullptr)) {
+  if (!rx::thread::catchGuestSyscalls()) {
     perror("prctl failed\n");
     return 1;
   }
@@ -1422,8 +1230,8 @@ int main(int argc, const char *argv[]) {
     ipmi::createEventFlag("SceAvControlEvf", 0x121, 0);
   }
 
-  mainThread->hostTid = ::gettid();
-  mainThread->nativeHandle = pthread_self();
+  mainThread->hostTid = rpcsx::host::currentThreadId();
+  mainThread->nativeHandle = rpcsx::host::currentThreadHandle();
   orbis::g_currentThread = mainThread;
   rx::thread::setupSignalStack();
   rx::thread::setupThisThread();

@@ -16,6 +16,22 @@ inline bool interruptThread(ThreadHandle thread, int value);
 // Same as interruptThread() for the main thread of another host process.
 inline bool interruptProcess(std::int64_t hostPid, int value);
 
+// Identifiers of the calling thread and process, as the host tools show them.
+inline std::int64_t currentThreadId();
+inline std::int64_t currentProcessId();
+
+// A handle other threads can use to interrupt or configure the calling thread.
+inline ThreadHandle currentThreadHandle();
+
+// Names a thread for debuggers and profilers. Linux limits names to 15
+// characters.
+inline bool setThreadName(ThreadHandle thread, const char *name);
+inline void setCurrentThreadName(const char *name);
+
+// Starts a guest process as a copy of this host process, like fork(): returns
+// 0 in the new process, its host pid in this one, or -1 with errno set.
+inline std::int64_t forkProcess();
+
 // Number of logical CPUs of the host.
 inline unsigned hostCpuCount();
 

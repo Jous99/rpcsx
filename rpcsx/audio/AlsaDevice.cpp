@@ -1,4 +1,5 @@
 #include "AlsaDevice.hpp"
+#include "orbis/KernelAllocator.hpp"
 #include "orbis/utils/Logs.hpp"
 #include "rx/hexdump.hpp"
 
@@ -319,3 +320,5 @@ audio_buf_info AlsaDevice::getOSpace() {
       .bytes = static_cast<orbis::sint>(avail * frameBytes),
   };
 }
+
+AudioDevice *createHostAudioDevice() { return orbis::knew<AlsaDevice>(); }

@@ -8,12 +8,12 @@
 #include "vm.hpp"
 #include <bit>
 #include <crypto/sha1.h>
-#include <elf.h>
+#include "elf.hpp"
 #include <filesystem>
 #include <map>
 #include <orbis/thread/Process.hpp>
 #include <rx/align.hpp>
-#include <sys/mman.h>
+#include <rx/mem.hpp>
 #include <unordered_map>
 
 std::uint64_t monoPimpAddress;
@@ -522,7 +522,7 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
               vm::kMapFlagPrivate | vm::kMapFlagAnonymous |
                   (baseAddress ? vm::kMapFlagFixed : 0)));
 
-  if (imageBase == MAP_FAILED) {
+  if (imageBase == rx::mem::kMapFailed) {
     std::abort();
   }
 
@@ -950,7 +950,8 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
       auto segmentBegin =
           rx::alignDown(phdr.p_vaddr - baseAddress, phdr.p_align);
       auto segmentSize = segmentEnd - segmentBegin;
-      ::mprotect(imageBase + segmentBegin, segmentSize, PROT_WRITE);
+      rx::mem::protect(imageBase + segmentBegin, segmentSize,
+                       rx::mem::kProtWrite);
       std::memcpy(imageBase + phdr.p_vaddr - baseAddress,
                   image.data() + phdr.p_offset, phdr.p_filesz);
 

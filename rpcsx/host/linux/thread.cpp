@@ -381,10 +381,38 @@ void rx::thread::setupThisThread() {
     std::exit(-1);
   }
 
-  if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
-            (void *)orbis::kMaxAddress, ~0ull - orbis::kMaxAddress, nullptr)) {
+  if (!catchGuestSyscalls()) {
     perror("prctl failed\n");
     std::exit(-1);
+  }
+}
+
+bool rx::thread::catchGuestSyscalls() {
+  // Syscalls made from code below kMaxAddress (the guest) raise SIGSYS.
+  return prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
+               (void *)orbis::kMaxAddress, ~0ull - orbis::kMaxAddress,
+               nullptr) == 0;
+}
+
+void rx::thread::blockInterrupts() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  sigaddset(&set, SIGSYS);
+  if (pthread_sigmask(SIG_BLOCK, &set, nullptr)) {
+    perror("pthread_sigmask block");
+    std::abort();
+  }
+}
+
+void rx::thread::unblockInterrupts() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  sigaddset(&set, SIGSYS);
+  if (pthread_sigmask(SIG_UNBLOCK, &set, nullptr)) {
+    perror("pthread_sigmask unblock");
+    std::abort();
   }
 }
 

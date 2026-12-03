@@ -248,8 +248,12 @@ struct rx::formatter<T> {
   }
 };
 
+// Strings are ranges too, but they keep the standard formatter. The MSVC
+// standard library declares that one for every character type, which would make
+// this partial specialization ambiguous for std::string and std::string_view.
 template <typename T>
-  requires requires(T value) { std::begin(value) != std::end(value); }
+  requires requires(T value) { std::begin(value) != std::end(value); } &&
+           (!requires { typename T::traits_type; })
 struct rx::formatter<T> {
   constexpr rx::format_parse_context::iterator
   parse(rx::format_parse_context &ctx) {

@@ -5,9 +5,9 @@
 #include <cstddef>
 #include <string_view>
 
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 #define RX_PRETTY_FUNCTION __FUNCSIG__
-#elif defined(__GNUC__)
+#elif defined(__GNUC__) || defined(__clang__)
 #define RX_PRETTY_FUNCTION __PRETTY_FUNCTION__
 #else
 #define RX_PRETTY_FUNCTION ""
@@ -64,7 +64,7 @@ constexpr auto calcFieldCount() {
 consteval std::string_view unwrapName(std::string_view prefix,
                                       std::string_view pretty,
                                       bool dropNamespace) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   if (auto pos = pretty.find(prefix); pos != std::string_view::npos) {
     pretty.remove_prefix(pos + prefix.size());
   } else {
@@ -124,7 +124,7 @@ constexpr bool isField<TypeT(BaseT::*)> = true;
 
 template <auto &&V> constexpr auto getNameOf() {
   constexpr std::string_view prefix =
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
       "getNameOf<";
 #else
       "V = ";
@@ -140,7 +140,7 @@ template <auto V>
            std::is_pointer_v<std::remove_cvref_t<decltype(V)>>)
 constexpr auto getNameOf() {
   constexpr std::string_view prefix =
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
       "getNameOf<";
 #else
       "V = ";
@@ -153,7 +153,7 @@ constexpr auto getNameOf() {
 
 template <typename T> constexpr auto getNameOf() {
   constexpr std::string_view prefix =
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
       "getNameOf<";
 #else
       "T = ";

@@ -14,6 +14,15 @@ void *setupSignalStack();
 void *setupSignalStack(void *address);
 void setupThisThread();
 
+// Routes the syscalls that guest code of this thread makes to the Orbis
+// kernel. Returns false if the host refused.
+bool catchGuestSyscalls();
+
+// Hold back or let through the host interrupts that suspend a guest thread or
+// deliver guest syscalls and signals to it (see rpcsx::host::interruptThread).
+void blockInterrupts();
+void unblockInterrupts();
+
 void copyContext(orbis::MContext &dst, const rpcsx::host::NativeContext &src);
 void copyContext(orbis::Thread *thread, orbis::UContext &dst,
                  const rpcsx::host::NativeContext &src);

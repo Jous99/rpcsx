@@ -16,6 +16,9 @@ inline bool protectNone(void *address, std::size_t size);
 // Releases a range mapped with mapSharedFixed().
 inline bool unmapShared(void *address, std::size_t size);
 
+// Replaces a range with private zeroed memory with rx::mem::kProt* protection.
+inline bool mapAnonymousFixed(void *address, std::size_t size, int prot);
+
 // Prints the host memory map of this process to stderr.
 inline void printMemoryMap();
 } // namespace rpcsx::host

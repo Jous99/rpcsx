@@ -14,10 +14,19 @@ namespace orbis {
 struct KernelMemoryResource {
   mutable rx::shared_mutex m_heap_mtx;
   rx::shared_mutex m_heap_map_mtx;
-  void *m_heap_next = nullptr;
+  void *m_heap_next;
+
+  // Some standard libraries (MSVC's) allocate in the constructor of
+  // std::multimap, so kalloc runs while the maps below are still being built.
+  // Until they are, it only takes memory from the end of the heap.
+  bool m_free_lists_ready = false;
 
   kmultimap<std::size_t, void *> m_free_heap;
   kmultimap<std::size_t, void *> m_used_node;
+
+  explicit KernelMemoryResource(void *heapNext) : m_heap_next(heapNext) {
+    m_free_lists_ready = true;
+  }
 
   ~KernelMemoryResource() {
     rpcsx::host::unmapShared(std::bit_cast<void *>(kHeapBaseAddress),
@@ -55,8 +64,10 @@ void initializeAllocator() {
     std::abort();
   }
 
-  sMemoryResource = new (ptr) KernelMemoryResource();
-  sMemoryResource->m_heap_next = ptr + sizeof(KernelMemoryResource);
+  // kalloc may already be called while the resource is being constructed
+  // (see m_free_lists_ready), so publish it first.
+  sMemoryResource = reinterpret_cast<KernelMemoryResource *>(ptr);
+  new (ptr) KernelMemoryResource(ptr + sizeof(KernelMemoryResource));
 
   rx::print(stderr, "global: size {}, alignment {}\n", GlobalStorage::GetSize(),
             GlobalStorage::GetAlignment());
@@ -78,7 +89,7 @@ void *KernelMemoryResource::kalloc(std::size_t size, std::size_t align) {
   if (!size)
     std::abort();
 
-  if (m_heap_map_mtx.try_lock()) {
+  if (m_free_lists_ready && m_heap_map_mtx.try_lock()) {
     std::lock_guard lock(m_heap_map_mtx, std::adopt_lock);
 
     // Try to reuse previously freed block

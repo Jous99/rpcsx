@@ -20,28 +20,28 @@
 #include "thread.hpp"
 #include "vfs.hpp"
 #include "vm.hpp"
+#include "fault.hpp"
+#include "rpcsx/host/File.hpp"
+#include "rpcsx/host/Socket.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
-#include <fcntl.h>
-#include <linux/prctl.h>
 #include <map>
 #include <optional>
 #include <set>
 #include <string>
 #include <string_view>
-#include <sys/prctl.h>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 
 using namespace orbis;
 
 extern bool allowMonoDebug;
 
+#ifndef _WIN32
 extern "C" void __register_frame(const void *);
-void setupSigHandlers();
+#endif
 int guestExec(orbis::Thread *mainThread,
               rx::Ref<orbis::Module> executableModule,
               std::span<std::string> argv, std::span<std::string> envp);
@@ -363,7 +363,7 @@ orbis::SysResult socketPair(orbis::Thread *thread, orbis::sint domain,
 
   if (domain == 1 && type == 1 && protocol == 0) {
     int fds[2];
-    if (::socketpair(domain, type, protocol, fds)) {
+    if (!rpcsx::host::createUnixSocketPair(fds)) {
       return convertErrno();
     }
 
@@ -568,7 +568,7 @@ SysResult thr_new(orbis::Thread *thread, orbis::ptr<thr_param> param,
   }
   childThread->handle =
       std::thread{[=, childThread = rx::Ref<Thread>(childThread)] {
-        childThread->nativeHandle = pthread_self();
+        childThread->nativeHandle = rpcsx::host::currentThreadHandle();
         static_cast<void>(
             uwrite(_param.child_tid, slong(childThread->tid))); // TODO: verify
         auto context = rpcsx::host::createContext();
@@ -586,7 +586,7 @@ SysResult thr_new(orbis::Thread *thread, orbis::ptr<thr_param> param,
             context, orbis::RegisterId::rip,
             reinterpret_cast<std::uintptr_t>(_param.start_func));
 
-        childThread->hostTid = ::gettid();
+        childThread->hostTid = rpcsx::host::currentThreadId();
         childThread->context = context;
         childThread->state = orbis::ThreadState::RUNNING;
 
@@ -606,7 +606,8 @@ SysResult thr_new(orbis::Thread *thread, orbis::ptr<thr_param> param,
   }
   // The creating thread owns `handle` here, so its native handle is valid even
   // if the child has not published nativeHandle yet.
-  if (pthread_setname_np(childThread->handle.native_handle(), name.c_str())) {
+  if (!rpcsx::host::setThreadName(childThread->handle.native_handle(),
+                                 name.c_str())) {
     perror("pthread_setname_np");
   }
 
@@ -621,7 +622,7 @@ SysResult thr_exit(orbis::Thread *thread, orbis::ptr<orbis::slong> state) {
   }
 
   // FIXME: implement exit
-  pthread_setname_np(pthread_self(), "dead");
+  rpcsx::host::setCurrentThreadName("dead");
   while (true) {
     std::this_thread::sleep_for(std::chrono::seconds(60));
   }
@@ -769,7 +770,12 @@ SysResult fork(Thread *thread, slong flags) {
   auto flag = knew<std::atomic<bool>>();
   *flag = false;
 
-  int hostPid = ::fork();
+  auto hostPid = rpcsx::host::forkProcess();
+
+  if (hostPid < 0) {
+    kfree(flag, sizeof(*flag));
+    return ErrorCode::NOSYS;
+  }
 
   if (hostPid) {
     while (*flag == false) {
@@ -787,7 +793,7 @@ SysResult fork(Thread *thread, slong flags) {
   }
 
   auto process = orbis::createProcess(thread->tproc, childPid);
-  process->hostPid = ::getpid();
+  process->hostPid = rpcsx::host::currentProcessId();
   process->sysent = thread->tproc->sysent;
   process->onSysEnter = thread->tproc->onSysEnter;
   process->onSysExit = thread->tproc->onSysExit;
@@ -816,14 +822,14 @@ SysResult fork(Thread *thread, slong flags) {
   *flag = true;
 
   auto newThread = orbis::createThread(process, thread->name);
-  newThread->hostTid = ::gettid();
+  newThread->hostTid = rpcsx::host::currentThreadId();
   newThread->context = thread->context;
   newThread->fsBase = thread->fsBase;
 
   orbis::g_currentThread = newThread;
   newThread->retval[0] = 0;
   newThread->retval[1] = 1;
-  newThread->nativeHandle = pthread_self();
+  newThread->nativeHandle = rpcsx::host::currentThreadHandle();
 
   thread = orbis::g_currentThread;
 
@@ -831,14 +837,8 @@ SysResult fork(Thread *thread, slong flags) {
   rx::thread::initialize();
   rx::thread::setupThisThread();
 
-  auto logFd =
-      ::open(("log-" + std::to_string(thread->tproc->pid) + ".txt").c_str(),
-             O_CREAT | O_TRUNC | O_WRONLY, 0666);
-
-  dup2(logFd, 1);
-  dup2(logFd, 2);
-
-  ::close(logFd);
+  rpcsx::host::redirectStandardOutput(
+      ("log-" + std::to_string(thread->tproc->pid) + ".txt").c_str());
 
   return {};
 }
@@ -882,9 +882,10 @@ SysResult execve(Thread *thread, ptr<char> fname, ptr<ptr<char>> argv,
       name.resize(15);
     }
 
-    pthread_setname_np(pthread_self(), name.c_str());
+    rpcsx::host::setCurrentThreadName(name.c_str());
   }
-  std::printf("pid: %u\n", ::getpid());
+  std::printf("pid: %u\n",
+              static_cast<unsigned>(rpcsx::host::currentProcessId()));
 
   // if (thread->tid == 60001) {
   //     while (debuggerPresent == false) {
@@ -920,8 +921,8 @@ SysResult execve(Thread *thread, ptr<char> fname, ptr<ptr<char>> argv,
     rx::thread::initialize();
     rx::thread::setupThisThread();
 
-    thread->hostTid = ::gettid();
-    thread->nativeHandle = pthread_self();
+    thread->hostTid = rpcsx::host::currentThreadId();
+    thread->nativeHandle = rpcsx::host::currentThreadHandle();
     orbis::g_currentThread = thread;
 
     guestExec(thread, executableModule, _argv, _envv);
@@ -930,11 +931,17 @@ SysResult execve(Thread *thread, ptr<char> fname, ptr<ptr<char>> argv,
 }
 
 SysResult registerEhFrames(Thread *thread) {
+#ifdef _WIN32
+  // TODO: Windows unwinds through RtlAddFunctionTable, not .eh_frame. Until
+  // guest code runs on Windows, nothing needs to unwind through it.
+  (void)thread;
+#else
   for (auto [id, module] : thread->tproc->modulesMap) {
     if (module->ehFrame != nullptr) {
       __register_frame(module->ehFrame);
     }
   }
+#endif
 
   return {};
 }
@@ -947,14 +954,7 @@ void block(Thread *thread) {
   if (--thread->unblocked != 0) {
     return;
   }
-  sigset_t set;
-  sigemptyset(&set);
-  sigaddset(&set, SIGUSR1);
-  sigaddset(&set, SIGSYS);
-  if (pthread_sigmask(SIG_BLOCK, &set, nullptr)) {
-    perror("pthread_sigmask block");
-    std::abort();
-  }
+  rx::thread::blockInterrupts();
   // ORBIS_LOG_ERROR("blocking thread", thread->tid,
   // orbis::g_currentThread->tid);
 
@@ -977,14 +977,7 @@ void unblock(Thread *thread) {
   thread->altStack.push_back(altStack);
   rx::thread::setupSignalStack(altStack);
 
-  sigset_t set;
-  sigemptyset(&set);
-  sigaddset(&set, SIGUSR1);
-  sigaddset(&set, SIGSYS);
-  if (pthread_sigmask(SIG_UNBLOCK, &set, nullptr)) {
-    perror("pthread_sigmask unblock");
-    std::abort();
-  }
+  rx::thread::unblockInterrupts();
 }
 } // namespace
 

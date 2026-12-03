@@ -10,14 +10,13 @@
 #include "rx/hexdump.hpp"
 #include "rx/mem.hpp"
 #include "rx/print.hpp"
+#include "rpcsx/host/File.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "rx/watchdog.hpp"
 #include "vfs.hpp"
 #include "vm.hpp"
 #include <cstdint>
-#include <fcntl.h>
 #include <filesystem>
-#include <sys/mman.h>
-#include <sys/stat.h>
 
 ipmi::IpmiClient ipmi::audioIpmiClient;
 
@@ -306,7 +305,7 @@ ipmi::IpmiServer &ipmi::createIpmiServer(orbis::Process *process,
   server->serverImpl = serverImpl;
 
   std::thread{[server, serverImpl, name] {
-    pthread_setname_np(pthread_self(), name);
+    rpcsx::host::setCurrentThreadName(name);
     while (true) {
       orbis::IpmiServer::Packet packet;
       {
@@ -654,28 +653,29 @@ void ipmi::createShellCoreObjects(orbis::Process *process) {
             auto hostPath = rx::getShmGuestPath(realName);
             ORBIS_LOG_TODO("Register dialog", inData.data(), inData.size(),
                            realName.data());
-            int shmFd =
-                ::open(hostPath.c_str(), O_CREAT | O_RDWR, S_IRUSR | S_IWUSR);
+            int shmFd = rpcsx::host::openFile(
+                hostPath.string().c_str(),
+                rpcsx::host::kOpenReadWrite | rpcsx::host::kOpenCreate);
             if (shmFd == -1) {
               perror("shm_open");
               std::abort();
             }
 
-            struct stat controlStat;
-            if (::fstat(shmFd, &controlStat)) {
+            auto shmSize = rpcsx::host::fileSize(shmFd);
+            if (shmSize < 0) {
               perror("fstat");
               std::abort();
             }
 
-            auto shmAddress = reinterpret_cast<std::uint8_t *>(
-                rx::mem::map(nullptr, controlStat.st_size,
-                             PROT_READ | PROT_WRITE, MAP_SHARED, shmFd));
-            if (shmAddress == MAP_FAILED) {
+            auto shmAddress =
+                static_cast<std::uint8_t *>(rpcsx::host::mapFile(
+                    nullptr, shmSize, rx::mem::kProtRead | rx::mem::kProtWrite,
+                    true, shmFd, 0));
+            if (shmAddress == nullptr) {
               perror("mmap");
               std::abort();
             }
-            orbis::g_context->dialogs.emplace_back(shmAddress,
-                                                   controlStat.st_size);
+            orbis::g_context->dialogs.emplace_back(shmAddress, shmSize);
             return 0;
           })
       .addSyncMethod(

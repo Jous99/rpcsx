@@ -8,6 +8,7 @@
 #include <sched.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 namespace rpcsx::host {
 inline bool interruptThread(ThreadHandle thread, int value) {
@@ -18,6 +19,20 @@ inline bool interruptProcess(std::int64_t hostPid, int value) {
   return ::sigqueue(static_cast<pid_t>(hostPid), SIGUSR1,
                     {.sival_int = value}) == 0;
 }
+
+inline std::int64_t currentThreadId() { return ::gettid(); }
+inline std::int64_t currentProcessId() { return ::getpid(); }
+inline ThreadHandle currentThreadHandle() { return pthread_self(); }
+
+inline bool setThreadName(ThreadHandle thread, const char *name) {
+  return pthread_setname_np(thread, name) == 0;
+}
+
+inline void setCurrentThreadName(const char *name) {
+  pthread_setname_np(pthread_self(), name);
+}
+
+inline std::int64_t forkProcess() { return ::fork(); }
 
 inline unsigned hostCpuCount() { return static_cast<unsigned>(get_nprocs()); }
 

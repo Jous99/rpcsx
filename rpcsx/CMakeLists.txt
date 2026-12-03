@@ -11,20 +11,20 @@ endif()
 
 add_subdirectory(cpu)
 
-if(LINUX AND WITH_PS4)
-  find_package(libunwind REQUIRED)
-  find_package(sox REQUIRED)
-  find_package(ALSA REQUIRED)
+if((LINUX OR WIN32) AND WITH_PS4)
+  if(LINUX)
+    find_package(libunwind REQUIRED)
+    find_package(sox REQUIRED)
+    find_package(ALSA REQUIRED)
+  endif()
 
   add_subdirectory(gpu)
   add_subdirectory(core)
 
   add_executable(rpcsx
     audio/AudioDevice.cpp
-    audio/AlsaDevice.cpp
 
     iodev/a53io.cpp
-    iodev/ajm.cpp
     iodev/blockpool.cpp
     iodev/bt.cpp
     iodev/camera.cpp
@@ -79,15 +79,43 @@ if(LINUX AND WITH_PS4)
 
     main.cpp
     AudioOut.cpp
-    backtrace.cpp
     vm.cpp
     ops.cpp
     linker.cpp
     io-device.cpp
-    host/linux/thread.cpp
     vfs.cpp
     ipmi.cpp
+    fault.cpp
   )
+
+  # Host-specific parts (see rpcsx/host).
+  if(LINUX)
+    target_sources(rpcsx PRIVATE
+      audio/AlsaDevice.cpp
+      backtrace.cpp
+      host/linux/signals.cpp
+      host/linux/thread.cpp
+    )
+  elseif(WIN32)
+    target_sources(rpcsx PRIVATE
+      audio/NullHostAudioDevice.cpp
+      host/windows/backtrace.cpp
+      host/windows/signals.cpp
+      host/windows/thread.cpp
+    )
+  endif()
+
+  # /dev/ajm decodes audio with FFmpeg when the build has it.
+  if(TARGET ffmpeg::avcodec)
+    target_sources(rpcsx PRIVATE iodev/ajm.cpp)
+    target_link_libraries(rpcsx PUBLIC
+      ffmpeg::avcodec
+      ffmpeg::swresample
+      ffmpeg::avutil
+    )
+  else()
+    target_sources(rpcsx PRIVATE iodev/ajm-unavailable.cpp)
+  endif()
 
   target_base_address(rpcsx 0x0000070000000000)
   target_compile_options(rpcsx PRIVATE "-mfsgsbase")
@@ -97,19 +125,22 @@ if(LINUX AND WITH_PS4)
   target_include_directories(rpcsx PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
   target_link_libraries(rpcsx
   PUBLIC
-    ffmpeg::avcodec
-    ffmpeg::swresample
-    ffmpeg::avutil
     Atrac9
     rpcsx-gpu
     orbis::kernel
     rx
     libcrypto
-    libunwind::unwind-x86_64
     xbyak::xbyak
-    sox::sox
-    ALSA::ALSA
     rpcsx-core
   )
+
+  if(LINUX)
+    target_link_libraries(rpcsx PUBLIC
+      libunwind::unwind-x86_64
+      sox::sox
+      ALSA::ALSA
+    )
+    target_compile_definitions(rpcsx PRIVATE RPCSX_HAS_SOX)
+  endif()
 endif()
 

@@ -5,7 +5,7 @@
 #include "orbis/uio.hpp"
 #include "orbis/utils/Logs.hpp"
 #include <span>
-#include <unistd.h>
+#include "rpcsx/host/File.hpp"
 
 struct EvlgFile : orbis::File {};
 struct EvlgDevice : orbis::IoDevice {
@@ -31,8 +31,8 @@ static orbis::ErrorCode evlg_write(orbis::File *file, orbis::Uio *uio,
 
   for (auto vec : std::span(uio->iov, uio->iovcnt)) {
     uio->offset += vec.len;
-    ::write(dev->outputFd, vec.base, vec.len);
-    ::write(2, vec.base, vec.len);
+    rpcsx::host::writeFile(dev->outputFd, vec.base, vec.len);
+    rpcsx::host::writeFile(2, vec.base, vec.len);
   }
   return {};
 }

@@ -23,6 +23,11 @@ inline bool unmapShared(void *address, std::size_t size) {
   return ::munmap(address, size) == 0;
 }
 
+inline bool mapAnonymousFixed(void *address, std::size_t size, int prot) {
+  return ::mmap(address, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED,
+                -1, 0) != MAP_FAILED;
+}
+
 inline void printMemoryMap() {
   FILE *maps = std::fopen("/proc/self/maps", "r");
   if (maps == nullptr) {
