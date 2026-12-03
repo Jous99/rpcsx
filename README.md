@@ -24,6 +24,7 @@ Windows port (no WSL) is in progress.
 - [Getting the source](#getting-the-source)
 - [Building on Linux](#building-on-linux)
 - [Building on Windows](#building-on-windows)
+  - [Windows launcher](#windows-launcher)
 - [Preparing the firmware](#preparing-the-firmware)
 - [Running](#running)
 - [Controls](#controls)
@@ -59,7 +60,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 | Host | Status |
 |---|---|
 | Linux x86-64 | ✅ Supported. Boots the system software. |
-| Windows x86-64 (native) | 🚧 Port in progress: does not build or run yet. See the [roadmap](#windows-port-roadmap). |
+| Windows x86-64 (native) | 🚧 Port in progress: `rpcsx.exe` builds, but cannot run guest code yet. See the [roadmap](#windows-port-roadmap). |
 | Windows through WSL2 | ⚠️ Runs the Linux build with software rendering only. |
 | macOS | ❌ Not planned for now. |
 
@@ -153,8 +154,10 @@ The binaries are placed in `build/bin/` (`rpcsx`, `unself`,
 ## Building on Windows
 
 > [!IMPORTANT]
-> The native Windows port is not functional yet. These steps are for working
-> on the port; see the [roadmap](#windows-port-roadmap) for what is missing.
+> The native Windows port builds `rpcsx.exe`, but it cannot run guest code yet:
+> mechanisms that are not ported stop with a "not implemented on Windows yet"
+> message. These steps are for working on the port; see the
+> [roadmap](#windows-port-roadmap) for what is missing.
 
 1. Install Visual Studio 2026 Community with the **Desktop development with
    C++** workload and the **C++ Clang tools for Windows** component, plus CMake
@@ -170,6 +173,32 @@ cmake --build build-windows
 
 `clang`/`clang++` (the GNU-style driver) is used on purpose instead of
 `clang-cl`, because the build passes GCC-style flags such as `-mfsgsbase`.
+
+FFmpeg is not built on Windows (its build needs a POSIX shell), so AJM audio
+decoding answers "not available" there for now.
+
+### Windows launcher
+
+`tools/launcher-windows` is a launcher for Windows with a console-style home
+screen: a tile for the system software, one per game, and the game's art as
+background. It runs `rpcsx.exe` with `--fw` and shows its output. It works with
+the keyboard (arrows, Enter, `S` for settings, Esc) and with an XInput
+controller (D-pad or stick, A, B, Y).
+
+![RPCSX launcher](tools/launcher-windows/screenshot.png)
+
+It needs the .NET 8 SDK (installed with Visual Studio's .NET desktop workload,
+or on its own):
+
+```powershell
+dotnet build tools/launcher-windows -c Release
+```
+
+Then run `tools/launcher-windows/bin/Release/net8.0-windows/rpcsx-launcher.exe`.
+It finds `rpcsx.exe` in `build-windows/bin` on its own. In its settings, choose
+the firmware folder and the folders that hold extracted games (each game folder
+has `eboot.bin` and `sce_sys/param.sfo`). Settings are kept in
+`%APPDATA%\rpcsx-launcher\settings.json`.
 
 ## Preparing the firmware
 
@@ -276,13 +305,19 @@ devices. What does depend on it is concentrated in the **host layer**:
 rpcsx/host/
 ├── include/rpcsx/host/   # OS-neutral interface, picks the implementation
 │   ├── Context.hpp       # guest thread CPU context (registers)
-│   └── linux/            # Linux implementation headers
-└── linux/                # Linux implementation sources (thread.cpp, …)
+│   ├── File.hpp          # host files: open, read/write, stat, map
+│   ├── Memory.hpp        # anonymous memory at fixed addresses
+│   ├── Socket.hpp        # local (AF_UNIX) sockets
+│   ├── Thread.hpp        # host thread ids, names, process creation
+│   ├── linux/            # Linux implementation headers
+│   └── windows/          # Windows implementation headers
+├── linux/                # Linux sources (thread.cpp, signals.cpp)
+└── windows/              # Windows sources (thread.cpp, signals.cpp, …)
 ```
 
 Code outside `rpcsx/host` must not use OS-specific APIs for the mechanisms the
 host layer covers; it calls the neutral interface instead, and each OS
-provides its own implementation (`linux/`, later `windows/`). The low-level
+provides its own implementation (`linux/`, `windows/`). The low-level
 library `rx` follows the same rule with `#ifdef` per platform (for example
 `rx::mem`, `rx::shared_atomic32`).
 
@@ -294,24 +329,26 @@ implementation:
 
 | Mechanism | Linux | Windows plan | Status |
 |---|---|---|---|
-| Guest thread CPU context | `ucontext_t` | `CONTEXT` | ✅ Interface in place (Linux) |
+| Guest thread CPU context | `ucontext_t` | `CONTEXT` | ✅ |
 | Host memory (`rx::mem`) | `mmap` / `mprotect` | `VirtualAlloc` / `VirtualProtect` | ✅ Private memory |
 | Wait/wake on an address (`rx::shared_atomic32`) | `futex` | `WaitOnAddress` | ⚠️ Same process only |
 | Catching guest syscalls | Syscall User Dispatch (`prctl` + `SIGSYS`) | Rewrite each `syscall` instruction when a module is loaded | ❌ |
 | Guest TLS (`fs` base) | `wrfsbase` | Rewrite `fs:` accesses when a module is loaded | ❌ |
-| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers, `SuspendThread` / APCs | ❌ |
+| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers, `SuspendThread` / APCs | ⚠️ GPU cache faults only |
 | Guest memory shared between processes | 1 TB `memfd` mapped at fixed addresses | Section objects and placeholders (`VirtualAlloc2`, `MapViewOfFile3`) | ❌ |
 | Kernel heap shared between processes | `MAP_SHARED` heap inherited through `fork` | Named section mapped at the same address in every process | ❌ |
-| Guest processes | `fork()` | `CreateProcess` of `rpcsx.exe` plus state handoff | ❌ |
+| Guest processes | `fork()` | `CreateProcess` of `rpcsx.exe` plus state handoff | ❌ Returns `ENOSYS` |
 | Cross-process wait/wake | `futex` on shared memory | Shared-memory wait queues with named events | ❌ |
-| Host files (`/dev`, VFS) | POSIX `open` / `read` / `getdents` | Win32 file API | ❌ |
-| Audio | ALSA | WASAPI | ❌ |
+| Host files (`/dev`, VFS) | POSIX `open` / `read` / `getdents` | Win32 file API | ✅ Except mappings at fixed addresses |
+| Local sockets | `AF_UNIX` | `AF_UNIX` in Winsock | ❌ Returns `ENOSYS` |
+| Unwinding through guest code | `__register_frame` | `RtlAddFunctionTable` | ❌ |
+| Audio | ALSA | WASAPI | ⚠️ Silent output device |
 | Window and input | GLFW (X11/Wayland) | GLFW (Win32) | ✅ GLFW is cross-platform |
 
 Milestones:
 
-1. **Builds on Windows:** every target compiles with Clang; mechanisms not yet
-   ported stop with a clear "not implemented on Windows" message.
+1. ✅ **Builds on Windows:** every target compiles with Clang; mechanisms not
+   yet ported stop with a clear "not implemented on Windows" message.
 2. **Runs one process:** syscall and TLS rewriting, faults and memory, enough
    to run a single guest executable.
 3. **Boots the system software:** processes, shared kernel heap,
@@ -353,6 +390,11 @@ Compared to upstream RPCSX:
   guest thread CPU context.
 - `rx` gained Windows implementations of `rx::mem` and fixes to the Windows
   `rx::shared_atomic32`.
+- Files, sockets, thread names, process creation and fault handling go
+  through the host layer, with Windows implementations; `rpcsx.exe` builds
+  with Clang on Windows.
+- GPU register and descriptor bitfields keep the same layout under the
+  Microsoft ABI.
 
 **Build**
 - Builds with GCC 15.
