@@ -9,6 +9,7 @@
 #include "fault.hpp"
 #include "orbis/thread/Thread.hpp"
 #include "rpcsx/host/Context.hpp"
+#include "rpcsx/host/Memory.hpp"
 #include "orbis/ucontext.hpp"
 #include "rpcsx/host/windows/Windows.hpp"
 #include "thread.hpp"
@@ -40,6 +41,10 @@ static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
     // [0] is 0 for a read, 1 for a write, 8 for an execution.
     bool isWrite = record->ExceptionInformation[0] == 1;
     auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
+
+    if (rpcsx::host::commitSharedOnDemand(address)) {
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
 
     if (handleGpuCacheFault(address, isWrite)) {
       return EXCEPTION_CONTINUE_EXECUTION;

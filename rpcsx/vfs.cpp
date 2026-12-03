@@ -20,7 +20,9 @@ static orbis::FileOps devfs_ops = {
 };
 
 struct DevFs : orbis::IoDevice {
-  std::map<std::string, rx::Ref<IoDevice>, std::less<>> devices;
+  // In the kernel heap, so that guest processes in other host processes
+  // (Windows) can use it.
+  orbis::kmap<orbis::kstring, rx::Ref<IoDevice>, std::less<>> devices;
 
   orbis::ErrorCode open(rx::Ref<orbis::File> *file, const char *path,
                         std::uint32_t flags, std::uint32_t mode,
@@ -84,6 +86,34 @@ void vfs::fork() {
   }
 }
 
+void vfs::exportMounts(MountList &mounts) {
+  std::lock_guard lock(gMountMtx);
+  for (auto &[path, device] : gMountsMap) {
+    mounts.emplace_back(orbis::kstring(path), device);
+  }
+}
+
+void vfs::importMounts(const MountList &mounts) {
+  std::lock_guard lock(gMountMtx);
+  gMountsMap.clear();
+
+  // Like fork(): the devices are shared, /dev and /proc are the process's.
+  gDevFs = orbis::knew<DevFs>();
+  for (auto &[path, device] : mounts) {
+    if (path == "/dev/") {
+      for (auto &dev : static_cast<DevFs *>(device.get())->devices) {
+        gDevFs->devices[dev.first] = dev.second;
+      }
+      continue;
+    }
+
+    gMountsMap[std::string(path)] = device;
+  }
+
+  gMountsMap["/dev/"] = gDevFs;
+  gMountsMap["/proc/"] = orbis::knew<ProcFs>();
+}
+
 void vfs::initialize() {
   gDevFs = orbis::knew<DevFs>();
   gMountsMap.emplace("/dev/", gDevFs);
@@ -97,7 +127,7 @@ void vfs::deinitialize() {
 
 void vfs::addDevice(std::string name, orbis::IoDevice *device) {
   std::lock_guard lock(gMountMtx);
-  gDevFs->devices[std::move(name)] = device;
+  gDevFs->devices[orbis::kstring(name)] = device;
 }
 
 std::pair<rx::Ref<orbis::IoDevice>, std::string>

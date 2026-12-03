@@ -1,6 +1,7 @@
 #pragma once
 
 #include "orbis/error/SysResult.hpp"
+#include "orbis/KernelAllocator.hpp"
 #include "orbis/file.hpp"
 #include "rx/Rc.hpp"
 #include <filesystem>
@@ -11,6 +12,13 @@ struct IoDevice;
 
 namespace vfs {
 void fork();
+
+// The mount table, as kernel objects. A guest process started in another
+// host process (Windows) gets the table of its parent through these.
+using MountList =
+    orbis::kvector<std::pair<orbis::kstring, rx::Ref<orbis::IoDevice>>>;
+void exportMounts(MountList &mounts);
+void importMounts(const MountList &mounts);
 void initialize();
 void deinitialize();
 void addDevice(std::string name, orbis::IoDevice *device);

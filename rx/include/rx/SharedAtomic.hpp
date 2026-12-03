@@ -15,6 +15,11 @@ static constexpr auto kSpinCount = 16;
 
 inline thread_local bool (*g_scopedUnblock)(bool) = nullptr;
 
+// Marks [begin, end) as memory shared with other host processes. On Windows,
+// where waits on an address only see wakes of the same process, waits on
+// such memory poll as well.
+void setCrossProcessRange(std::uintptr_t begin, std::uintptr_t end);
+
 bool try_spin_wait(auto &&pred) {
   for (std::size_t i = 0; i < kSpinCount; ++i) {
     if (pred()) {

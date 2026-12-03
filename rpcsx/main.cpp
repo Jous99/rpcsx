@@ -8,6 +8,7 @@
 #include "ipmi.hpp"
 #include "linker.hpp"
 #include "ops.hpp"
+#include "spawn.hpp"
 #include "orbis/ucontext.hpp"
 #include "orbis/utils/Logs.hpp"
 #include "rx/Config.hpp"
@@ -566,6 +567,98 @@ int guestExec(orbis::Thread *mainThread,
                    envp);
 }
 
+#ifdef _WIN32
+orbis::SysResult rpcsx::spawnGuestProcess(SpawnInfo *info) {
+  char address[32];
+  std::snprintf(address, sizeof(address), "%llx",
+                static_cast<unsigned long long>(
+                    reinterpret_cast<std::uintptr_t>(info)));
+
+  auto hostPid = rpcsx::host::spawnSelf({"--spawn", address});
+  if (hostPid < 0) {
+    return orbis::ErrorCode::AGAIN;
+  }
+
+  info->process->hostPid = hostPid;
+
+  // The kernel heap is shared with the new process, so it reports through
+  // info->state.
+  while (true) {
+    auto state = info->state.load();
+    if (state == kSpawnStarted) {
+      return {};
+    }
+    if (state == kSpawnFailed) {
+      return orbis::ErrorCode::NOEXEC;
+    }
+
+    static_cast<void>(info->state.wait(state, std::chrono::milliseconds(50)));
+  }
+}
+
+int rpcsx::runSpawnedProcess(SpawnInfo *info) {
+  if (!orbis::attachAllocator()) {
+    std::fprintf(stderr, "rpcsx: failed to attach to the kernel heap\n");
+    return 1;
+  }
+
+  auto process = info->process;
+  process->hostPid = rpcsx::host::currentProcessId();
+
+  rpcsx::host::redirectStandardOutput(
+      ("log-" + std::to_string(process->pid) + ".txt").c_str());
+
+  rx::thread::initialize();
+  vfs::importMounts(info->mounts);
+  vm::initialize(process->pid);
+
+  std::string path(info->path);
+  std::vector<std::string> argv(info->argv.begin(), info->argv.end());
+  std::vector<std::string> envv(info->envv.begin(), info->envv.end());
+
+  auto name = path.substr(path.rfind('/') + 1);
+  auto thread = orbis::createThread(process, name);
+  thread->hostTid = rpcsx::host::currentThreadId();
+  thread->nativeHandle = rpcsx::host::currentThreadHandle();
+  orbis::g_currentThread = thread;
+
+  for (auto [id, mod] : process->modulesMap) {
+    process->modulesMap.close(id);
+  }
+  process->nextTlsSlot = 1;
+
+  auto executableModule = rx::linker::loadModuleFile(path, thread);
+  if (executableModule == nullptr) {
+    std::fprintf(stderr, "rpcsx: failed to load %s\n", path.c_str());
+    info->state.store(kSpawnFailed);
+    info->state.notify_all();
+    return 1;
+  }
+
+  executableModule->id = process->modulesMap.insert(executableModule);
+  process->processParam = executableModule->processParam;
+  process->processParamSize = executableModule->processParamSize;
+  process->event.emit(orbis::kEvFiltProc, orbis::kNoteExec);
+
+  std::printf("rpcsx: guest process %d (%s) started\n",
+              static_cast<int>(process->pid), path.c_str());
+
+  // The parent frees `info` once it sees this.
+  info->state.store(kSpawnStarted);
+  info->state.notify_all();
+
+  std::thread([&] {
+    thread->hostTid = rpcsx::host::currentThreadId();
+    thread->nativeHandle = rpcsx::host::currentThreadHandle();
+    orbis::g_currentThread = thread;
+    rx::thread::setupSignalStack();
+    rx::thread::setupThisThread();
+    guestExec(thread, executableModule, argv, envv);
+  }).join();
+  std::abort();
+}
+#endif
+
 static void usage(const char *argv0) {
   std::println("{} [<options>...] <virtual path to elf> [args...]", argv0);
   std::println("  options:");
@@ -736,6 +829,12 @@ int main(int argc, const char *argv[]) {
   setupSigHandlers();
 #endif
   applyLogLevelFromEnv();
+#ifdef _WIN32
+  if (argc == 3 && argv[1] == std::string_view("--spawn")) {
+    return rpcsx::runSpawnedProcess(reinterpret_cast<rpcsx::SpawnInfo *>(
+        std::strtoull(argv[2], nullptr, 16)));
+  }
+#endif
 
   if (argc == 2) {
     if (std::strcmp(argv[1], "-h") == 0 ||

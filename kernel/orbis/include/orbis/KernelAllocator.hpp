@@ -83,5 +83,10 @@ template <typename T> void kdelete(T *ptr) {
 // clang-format on
 
 void initializeAllocator();
+
+// Maps the kernel heap that the first host process of the session created
+// (Windows, where guest processes are separate host processes that are not
+// forked). Returns false if it is not there.
+bool attachAllocator();
 void deinitializeAllocator();
 } // namespace orbis

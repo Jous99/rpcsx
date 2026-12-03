@@ -2,6 +2,7 @@
 #include "KernelObject.hpp"
 #include "rpcsx/host/Memory.hpp"
 #include "rx/Serializer.hpp"
+#include "rx/SharedAtomic.hpp"
 #include "rx/SharedMutex.hpp"
 #include "rx/print.hpp"
 
@@ -15,6 +16,9 @@ struct KernelMemoryResource {
   mutable rx::shared_mutex m_heap_mtx;
   rx::shared_mutex m_heap_map_mtx;
   void *m_heap_next;
+
+  // Read by the host processes that attach to the heap (attachAllocator).
+  std::byte *m_global_storage = nullptr;
 
   // Some standard libraries (MSVC's) allocate in the constructor of
   // std::multimap, so kalloc runs while the maps below are still being built.
@@ -74,6 +78,22 @@ void initializeAllocator() {
   // allocate whole global storage
   g_globalStorage = (std::byte *)sMemoryResource->kalloc(
       GlobalStorage::GetSize(), GlobalStorage::GetAlignment());
+  sMemoryResource->m_global_storage = g_globalStorage;
+
+  rx::setCrossProcessRange(kHeapBaseAddress, kHeapBaseAddress + kHeapSize);
+}
+
+bool attachAllocator() {
+  auto ptr = std::bit_cast<std::byte *>(kHeapBaseAddress);
+
+  if (!rpcsx::host::mapSharedFixed(ptr, kHeapSize)) {
+    return false;
+  }
+
+  sMemoryResource = reinterpret_cast<KernelMemoryResource *>(ptr);
+  g_globalStorage = sMemoryResource->m_global_storage;
+  rx::setCrossProcessRange(kHeapBaseAddress, kHeapBaseAddress + kHeapSize);
+  return g_globalStorage != nullptr;
 }
 
 void deinitializeAllocator() {

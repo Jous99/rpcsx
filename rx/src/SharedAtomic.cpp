@@ -149,9 +149,26 @@ int shared_atomic32::notify_n(int count) const {
 
 #pragma comment(lib, "Synchronization.lib")
 
-// TODO(windows-port): WaitOnAddress only wakes threads of the same process.
-// Guest processes share kernel objects across host processes, so this needs a
-// cross-process wait before multi-process guests can work on Windows.
+// WaitOnAddress only wakes threads of the same process. Guest processes share
+// kernel objects across host processes, so waits on that memory wake up every
+// kCrossProcessPollMs to look at the value again, and report a spurious wake
+// (callers loop on those, like on FUTEX_WAIT).
+// TODO(windows-port): a real cross-process wait queue.
+static constexpr DWORD kCrossProcessPollMs = 2;
+static std::atomic<std::uintptr_t> gCrossProcessBegin = 0;
+static std::atomic<std::uintptr_t> gCrossProcessEnd = 0;
+
+void rx::setCrossProcessRange(std::uintptr_t begin, std::uintptr_t end) {
+  gCrossProcessBegin = begin;
+  gCrossProcessEnd = end;
+}
+
+static bool isCrossProcess(const void *address) {
+  auto value = reinterpret_cast<std::uintptr_t>(address);
+  return value >= gCrossProcessBegin.load(std::memory_order::relaxed) &&
+         value < gCrossProcessEnd.load(std::memory_order::relaxed);
+}
+
 std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
                                      std::chrono::microseconds usec_timeout) {
   bool useTimeout = usec_timeout != std::chrono::microseconds::max();
@@ -172,8 +189,18 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
         std::min<long long>(ms, static_cast<long long>(INFINITE - 1)));
   }
 
+  bool polling = isCrossProcess(this) && timeoutMs > kCrossProcessPollMs;
+  if (polling) {
+    timeoutMs = kCrossProcessPollMs;
+  }
+
   BOOL result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t), timeoutMs);
   DWORD error = result ? ERROR_SUCCESS : GetLastError();
+  if (polling && !result && error == ERROR_TIMEOUT) {
+    // Not a timeout of the caller: look at the value again.
+    result = TRUE;
+    error = ERROR_SUCCESS;
+  }
 
   if (unblock) {
     if (!g_scopedUnblock(false)) {
@@ -214,4 +241,9 @@ int shared_atomic32::notify_n(int count) const {
 }
 #else
 #error Unimplemented atomic for this platform
+#endif
+
+#ifndef _WIN32
+// Futexes on shared mappings already wake waiters of every process.
+void rx::setCrossProcessRange(std::uintptr_t, std::uintptr_t) {}
 #endif
