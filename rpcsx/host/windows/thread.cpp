@@ -1,31 +1,562 @@
 // Windows implementation of rx::thread (see thread.hpp).
 //
-// The conversions between the guest context (orbis::UContext) and the host
-// CONTEXT are complete. Running guest code is not: on Linux guest syscalls
-// are caught with Syscall User Dispatch and the guest TLS lives in the fs
-// base, and Windows has neither. Both need the guest modules to be rewritten
-// when they are loaded (milestone 2 of the Windows port, see README.md).
+// Linux runs guest code as it is: Syscall User Dispatch turns guest syscalls
+// into SIGSYS, the guest TLS lives in the fs base, and SIGUSR1 suspends guest
+// threads or delivers guest signals to them. Windows has none of these, so:
+//
+// - Syscalls. When a guest module is loaded, patchGuestCode() rewrites its
+//   syscall instructions (0f 05) into ud2 (0f 0b). The vectored exception
+//   handler recognizes them, saves the guest registers and moves the thread
+//   to syscallEntry(), which runs on the host stack of the thread (the part
+//   below rx::thread::invoke) and returns to guest code with
+//   RtlRestoreContext. Nothing runs inside the exception handler or on the
+//   guest stack, so syscalls may block, switch contexts or never return.
+//
+// - TLS. Guest code finds its thread control block with `mov reg, fs:[0]`.
+//   Windows uses fs for nothing in 64-bit code but cannot set its base, so
+//   patchGuestCode() rewrites these reads into `mov reg, gs:[TlsSlots[n]]`,
+//   a TLS slot of the TEB that holds thread->fsBase while guest code runs.
+//   Reads of other fields of the control block (fs:[disp]) jump to stubs
+//   placed after the module image. Other uses of fs are reported.
+//
+// - Interrupts. interruptThread() suspends the thread and, when it is in
+//   guest code or in a window opened by unblockInterrupts(), redirects it to
+//   interruptEntry(), which does what the SIGUSR1 handler does on Linux.
+//   Otherwise the interrupt waits until the thread reaches such a point.
 
 #include "thread.hpp"
+#include "orbis-config.hpp"
+#include "orbis/sys/sysentry.hpp"
 #include "orbis/thread/Process.hpp"
 #include "orbis/thread/Thread.hpp"
 #include "orbis/utils/Logs.hpp"
 #include "rpcsx/host/Context.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "rx/align.hpp"
 #include "rx/mem.hpp"
 #include "rx/print.hpp"
 
+#include <atomic>
 #include <bit>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
+#include <unordered_set>
 
 namespace {
-[[noreturn]] void notImplemented(const char *what) {
-  rx::println(stderr,
-              "rpcsx: {} is not implemented on Windows yet (see the Windows "
-              "port roadmap in README.md)",
-              what);
+// Offset of TEB::TlsSlots, the 64 TLS slots that TlsAlloc() hands out first.
+constexpr std::uint32_t kTebTlsSlotsOffset = 0x1480;
+constexpr std::uint32_t kTebTlsSlotCount = 64;
+
+// The guest registers are restored with these: control and integer registers,
+// x87/SSE state. The segment registers are left alone (loading gs would
+// reset its base) and so is the extended (AVX) state.
+// TODO(windows-port): save and restore the upper halves of the YMM registers
+// (CONTEXT_XSTATE) across syscalls and interrupts.
+constexpr DWORD kGuestContextFlags = CONTEXT_FULL;
+
+[[noreturn]] void fatal(const char *message) {
+  std::fprintf(stderr, "rpcsx: %s\n", message);
   std::abort();
+}
+
+DWORD guestTlsSlot() {
+  static const DWORD slot = [] {
+    DWORD slot = TlsAlloc();
+    if (slot == TLS_OUT_OF_INDEXES || slot >= kTebTlsSlotCount) {
+      fatal("no TEB TLS slot is free for the guest TLS");
+    }
+    return slot;
+  }();
+  return slot;
+}
+
+void setGuestTls(orbis::Thread *thread) {
+  TlsSetValue(guestTlsSlot(), reinterpret_cast<void *>(thread->fsBase));
+}
+
+// The patched syscall instructions, so that a ud2 the guest itself executes
+// is not taken for a syscall.
+std::shared_mutex gPatchedSyscallsMutex;
+std::unordered_set<std::uintptr_t> gPatchedSyscalls;
+
+bool isPatchedSyscall(std::uintptr_t address) {
+  std::shared_lock lock(gPatchedSyscallsMutex);
+  return gPatchedSyscalls.contains(address);
+}
+
+constexpr std::size_t kMaxPendingInterrupts = 64;
+
+// Per host thread state of a thread that runs guest code.
+struct HostState {
+  DWORD threadId = 0;
+
+  // Top of the host stack used while guest code runs: the part of the
+  // thread's own stack below the frame of rx::thread::invoke.
+  std::uintptr_t hostStackTop = 0;
+
+  // Handed from the exception handler or an interrupter to the entry points.
+  // Each entry point copies what it needs before anything can overwrite it.
+  rpcsx::host::NativeContext savedContext;
+  int savedSignal = 0;
+
+  // Interrupts (guest signals, suspension) that could not be delivered yet.
+  std::mutex mutex;
+  int pending[kMaxPendingInterrupts];
+  std::size_t pendingCount = 0;
+
+  // The thread is in a window opened by unblockInterrupts().
+  std::atomic<bool> unblocked = false;
+
+  // The thread is on its way back to guest code: interrupts that find it in
+  // host code are retried until it gets there.
+  std::atomic<bool> returningToGuest = false;
+
+  // Serializes interrupters.
+  std::mutex interruptMutex;
+};
+
+thread_local HostState *tHostState = nullptr;
+
+std::mutex gHostStatesMutex;
+std::unordered_map<DWORD, HostState *> gHostStates;
+
+HostState *currentHostState() {
+  if (tHostState == nullptr) {
+    auto state = new HostState();
+    state->threadId = GetCurrentThreadId();
+    {
+      std::lock_guard lock(gHostStatesMutex);
+      gHostStates[state->threadId] = state;
+    }
+    tHostState = state;
+  }
+  return tHostState;
+}
+
+HostState *findHostState(DWORD threadId) {
+  std::lock_guard lock(gHostStatesMutex);
+  auto it = gHostStates.find(threadId);
+  return it == gHostStates.end() ? nullptr : it->second;
+}
+
+// Moves `cpu` (a thread stopped in an exception handler or suspended) to
+// `entry(state)`, running on `stackTop`.
+void redirect(CONTEXT &cpu, void (*entry)(HostState *), HostState *state,
+              std::uintptr_t stackTop) {
+  auto rsp = rx::alignDown(stackTop, 16) - 8; // as if `entry` was called
+  *reinterpret_cast<std::uint64_t *>(rsp) = 0; // ends stack walks here
+  cpu.Rip = reinterpret_cast<DWORD64>(entry);
+  cpu.Rsp = rsp;
+  cpu.Rcx = reinterpret_cast<DWORD64>(state);
+}
+
+[[noreturn]] void restoreContext(CONTEXT &cpu) {
+  cpu.ContextFlags = kGuestContextFlags;
+  RtlRestoreContext(&cpu, nullptr);
+  fatal("RtlRestoreContext returned");
+}
+
+// What SIGUSR1 does on Linux (handleSigUser): guestSignal -1 suspends the
+// thread, -2 only interrupts what it is doing, others are guest signals.
+// `guestContext` is the interrupted guest context, or null when the thread
+// was in host code.
+void handleInterrupt(orbis::Thread *thread, int guestSignal,
+                     rpcsx::host::NativeContext *guestContext) {
+  bool inGuestCode = guestContext != nullptr;
+
+  if (guestSignal == -1) {
+    if (inGuestCode) {
+      thread->unblock();
+    }
+
+    auto [value, locked] = thread->suspendFlags.fetch_op([](unsigned &value) {
+      if ((value & ~orbis::kThreadSuspendFlag) != 0) {
+        value |= orbis::kThreadSuspendFlag;
+        return true;
+      }
+
+      return false;
+    });
+
+    if (locked) {
+      thread->suspendFlags.notify_all();
+      value |= orbis::kThreadSuspendFlag;
+
+      while (true) {
+        while ((value & ~orbis::kThreadSuspendFlag) != 0) {
+          thread->suspendFlags.wait(value);
+          value = thread->suspendFlags.load(std::memory_order::relaxed);
+        }
+
+        bool unlocked = thread->suspendFlags.op([](unsigned &value) {
+          if ((value & ~orbis::kThreadSuspendFlag) == 0) {
+            value &= ~orbis::kThreadSuspendFlag;
+            return true;
+          }
+
+          return false;
+        });
+
+        if (unlocked) {
+          thread->suspendFlags.notify_all();
+          break;
+        }
+      }
+    }
+
+    if (inGuestCode) {
+      thread->block();
+    }
+  } else if (guestSignal >= 0) {
+    ORBIS_LOG_WARNING(__FUNCTION__, "handled signal", guestSignal, inGuestCode,
+                      thread->tid);
+
+    if (!rx::thread::invokeSignalHandler(thread, guestSignal, guestContext)) {
+      // No handler: the signal counts as delivered.
+      std::uint32_t prevValue = 1;
+      if (thread->interruptedMtx.compare_exchange_strong(prevValue, 0)) {
+        thread->interruptedMtx.notify_one();
+      }
+
+      guestSignal = -1;
+    }
+  }
+
+  if (inGuestCode && guestSignal != -1) {
+    std::uint32_t prevValue = 1;
+    if (thread->interruptedMtx.compare_exchange_strong(prevValue, 0)) {
+      thread->interruptedMtx.notify_one();
+    }
+  }
+}
+
+// Handles the interrupts that waited. With `returning`, the thread is
+// about to go back to guest code (`guestContext`): marks it so that later
+// interrupts wait for that instead of being queued.
+void drainPending(HostState *state, orbis::Thread *thread,
+                  rpcsx::host::NativeContext *guestContext, bool returning) {
+  while (true) {
+    int pending[kMaxPendingInterrupts];
+    std::size_t count;
+
+    {
+      std::lock_guard lock(state->mutex);
+      count = state->pendingCount;
+      std::memcpy(pending, state->pending, count * sizeof(int));
+      state->pendingCount = 0;
+
+      if (count == 0) {
+        if (returning) {
+          state->returningToGuest.store(true, std::memory_order::release);
+        }
+        return;
+      }
+    }
+
+    for (std::size_t i = 0; i < count; ++i) {
+      handleInterrupt(thread, pending[i], guestContext);
+    }
+  }
+}
+
+[[noreturn]] void returnToGuest(HostState *state, orbis::Thread *thread,
+                                rpcsx::host::NativeContext &guestContext) {
+  drainPending(state, thread, &guestContext, true);
+  setGuestTls(orbis::g_currentThread);
+  restoreContext(guestContext.cpu);
+}
+
+// Runs a guest syscall; the exception handler moved the thread here.
+[[noreturn]] void syscallEntry(HostState *state) {
+  rpcsx::host::NativeContext context;
+  context.cpu = state->savedContext.cpu;
+
+  auto thread = orbis::g_currentThread;
+  auto prevContext = std::exchange(thread->context, &context);
+  orbis::syscall_entry(thread);
+  thread = orbis::g_currentThread;
+  thread->context = prevContext;
+
+  returnToGuest(state, thread, context);
+}
+
+// Delivers a fault of guest code to the guest signal handler.
+[[noreturn]] void faultEntry(HostState *state) {
+  rpcsx::host::NativeContext context;
+  context.cpu = state->savedContext.cpu;
+  context.accessType = state->savedContext.accessType;
+  int signo = state->savedSignal;
+
+  auto thread = orbis::g_currentThread;
+  if (!rx::thread::invokeSignalHandler(thread, signo, &context)) {
+    fatal("guest signal handler disappeared");
+  }
+
+  returnToGuest(state, thread, context);
+}
+
+// An interrupter moved the thread here (see interruptThreadHook).
+[[noreturn]] void interruptEntry(HostState *state) {
+  rpcsx::host::NativeContext context;
+  context.cpu = state->savedContext.cpu;
+  int value = state->savedSignal;
+  bool inGuestCode = context.cpu.Rip < orbis::kMaxAddress;
+  bool wasUnblocked = state->unblocked.exchange(false);
+
+  auto thread = orbis::g_currentThread;
+  handleInterrupt(thread, value, inGuestCode ? &context : nullptr);
+
+  if (inGuestCode) {
+    returnToGuest(state, thread, context);
+  }
+
+  // Back to the unblocked host code that was interrupted.
+  state->unblocked.store(wasUnblocked);
+  if (wasUnblocked) {
+    drainPending(state, thread, nullptr, false);
+  }
+  restoreContext(context.cpu);
+}
+
+bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
+  auto state = findHostState(GetThreadId(handle));
+  if (state == nullptr) {
+    errno = ESRCH;
+    return false;
+  }
+
+  std::lock_guard interruptLock(state->interruptMutex);
+
+  for (int attempt = 0;; ++attempt) {
+    if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+      errno = ESRCH;
+      return false;
+    }
+
+    // Nothing below may allocate or print: the suspended thread could hold
+    // the heap or stdio locks.
+    CONTEXT cpu{};
+    cpu.ContextFlags = kGuestContextFlags;
+    if (!GetThreadContext(handle, &cpu)) {
+      ResumeThread(handle);
+      errno = EFAULT;
+      return false;
+    }
+
+    bool inGuestCode = cpu.Rip < orbis::kMaxAddress;
+    bool onHostStack = cpu.Rsp >= orbis::kMaxAddress;
+
+    if (inGuestCode || (onHostStack && state->unblocked.load())) {
+      state->returningToGuest.store(false);
+      state->savedContext.cpu = cpu;
+      state->savedSignal = value;
+      redirect(cpu, interruptEntry, state,
+               inGuestCode ? state->hostStackTop : cpu.Rsp - 512);
+      cpu.ContextFlags = kGuestContextFlags;
+      bool ok = SetThreadContext(handle, &cpu);
+      ResumeThread(handle);
+      if (!ok) {
+        errno = EFAULT;
+      }
+      return ok;
+    }
+
+    if (state->returningToGuest.load() && attempt < 1000) {
+      // Between the last check for interrupts and guest code: let it get
+      // there and try again.
+      ResumeThread(handle);
+      SwitchToThread();
+      continue;
+    }
+
+    bool queued = false;
+    {
+      std::lock_guard lock(state->mutex);
+      if (state->pendingCount < std::size(state->pending)) {
+        state->pending[state->pendingCount++] = value;
+        queued = true;
+      }
+    }
+    ResumeThread(handle);
+    if (!queued) {
+      errno = EAGAIN;
+    }
+    return queued;
+  }
+}
+
+LONG CALLBACK handleGuestException(EXCEPTION_POINTERS *exception) {
+  auto record = exception->ExceptionRecord;
+  auto &cpu = *exception->ContextRecord;
+
+  if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION ||
+      cpu.Rip >= orbis::kMaxAddress || orbis::g_currentThread == nullptr ||
+      tHostState == nullptr || !isPatchedSyscall(cpu.Rip)) {
+    return EXCEPTION_CONTINUE_SEARCH;
+  }
+
+  auto state = tHostState;
+  state->returningToGuest.store(false);
+  state->savedContext.cpu = cpu;
+  state->savedContext.cpu.Rip += 2; // past the syscall instruction
+  redirect(cpu, syscallEntry, state, state->hostStackTop);
+  return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+// Rewrites the guest syscall instructions into ud2; returns how many.
+std::size_t patchSyscalls(std::uint8_t *begin, std::uint8_t *end) {
+  // `mov r10, rcx` in both encodings, then `syscall`: the FreeBSD syscall
+  // stubs. Also `mov eax, imm32` / `mov rax, imm32` right before it.
+  static constexpr std::uint8_t kMovR10Rcx[] = {0x49, 0x89, 0xca};
+  static constexpr std::uint8_t kMovR10RcxAlt[] = {0x4c, 0x8b, 0xd1};
+
+  std::size_t patched = 0;
+  std::unique_lock lock(gPatchedSyscallsMutex);
+
+  for (auto it = begin + 5; it + 1 < end; ++it) {
+    if (it[0] != 0x0f || it[1] != 0x05) {
+      continue;
+    }
+
+    bool isStub = std::memcmp(it - 3, kMovR10Rcx, 3) == 0 ||
+                  std::memcmp(it - 3, kMovR10RcxAlt, 3) == 0 ||
+                  it[-5] == 0xb8 ||
+                  (it - begin >= 7 && it[-7] == 0x48 && it[-6] == 0xc7 &&
+                   it[-5] == 0xc0);
+    if (!isStub) {
+      continue;
+    }
+
+    it[1] = 0x0b; // ud2
+    gPatchedSyscalls.insert(reinterpret_cast<std::uintptr_t>(it));
+    ++patched;
+    ++it;
+  }
+
+  return patched;
+}
+
+// Size of the stub that replaces a guest TLS read through the thread control
+// block (`mov reg, fs:[disp]`, disp != 0).
+constexpr std::size_t kTlsStubSize = 32;
+
+// Calls `visit(instruction, length, reg, disp)` for each read of the guest
+// TLS: `mov r64, fs:[disp32]` (64 REX.W 8b modrm sib=25 disp32) and
+// `mov rax, fs:[moffs64]` (64 48 a1 imm64). `reg` is the destination.
+template <typename Visit>
+void forEachTlsRead(std::uint8_t *begin, std::uint8_t *end, Visit visit) {
+  for (auto it = begin; it + 9 <= end; ++it) {
+    if (it[0] != 0x64) {
+      continue;
+    }
+
+    // REX.W, optionally REX.R; REX.X would make r12 an index.
+    if ((it[1] == 0x48 || it[1] == 0x4c) && it[2] == 0x8b &&
+        (it[3] & 0xc7) == 0x04 && it[4] == 0x25) {
+      std::int32_t disp;
+      std::memcpy(&disp, it + 5, sizeof(disp));
+      int reg = ((it[3] >> 3) & 7) | (it[1] & 4 ? 8 : 0);
+      visit(it, 9, reg, static_cast<std::int64_t>(disp));
+      it += 8;
+      continue;
+    }
+
+    if (it + 11 <= end && it[1] == 0x48 && it[2] == 0xa1) {
+      std::int64_t offset;
+      std::memcpy(&offset, it + 3, sizeof(offset));
+      visit(it, 11, 0, offset);
+      it += 10;
+    }
+  }
+}
+
+struct TlsPatchStats {
+  std::size_t patched = 0;
+  std::size_t stubs = 0;
+  std::size_t unsupported = 0;
+};
+
+// The thread control block pointer (fs:[0]) is in a TEB TLS slot, so a read
+// of fs:[0] becomes a read of gs:[slot] in place. A read of another field of
+// the block, like fs:[0x10] (the pthread of the thread), needs one more load:
+// it jumps to a stub that does both and jumps back.
+TlsPatchStats patchTlsReads(std::uint8_t *begin, std::uint8_t *end,
+                            std::uint8_t *stubs, std::uint8_t *stubsEnd) {
+  TlsPatchStats stats;
+  std::uint32_t slotAddress = kTebTlsSlotsOffset + 8 * guestTlsSlot();
+
+  auto jump = [](std::uint8_t *from, std::uint8_t *to) {
+    auto rel = to - (from + 5);
+    if (rel != static_cast<std::int32_t>(rel)) {
+      return false;
+    }
+    std::int32_t rel32 = static_cast<std::int32_t>(rel);
+    from[0] = 0xe9;
+    std::memcpy(from + 1, &rel32, sizeof(rel32));
+    return true;
+  };
+
+  forEachTlsRead(begin, end, [&](std::uint8_t *insn, std::size_t length,
+                                 int reg, std::int64_t disp) {
+    if (disp == 0) {
+      insn[0] = 0x65; // gs
+      if (length == 9) {
+        std::memcpy(insn + 5, &slotAddress, sizeof(slotAddress));
+      } else {
+        std::uint64_t slotAddress64 = slotAddress;
+        std::memcpy(insn + 3, &slotAddress64, sizeof(slotAddress64));
+      }
+      ++stats.patched;
+      return;
+    }
+
+    if (disp != static_cast<std::int32_t>(disp) ||
+        stubs + kTlsStubSize > stubsEnd) {
+      ++stats.unsupported;
+      return;
+    }
+
+    auto stub = stubs;
+    std::memset(stub, 0xcc, kTlsStubSize);
+    auto out = stub;
+
+    // mov reg, gs:[slot]
+    *out++ = 0x65;
+    *out++ = static_cast<std::uint8_t>(0x48 | (reg & 8 ? 4 : 0));
+    *out++ = 0x8b;
+    *out++ = static_cast<std::uint8_t>(0x04 | ((reg & 7) << 3));
+    *out++ = 0x25;
+    std::memcpy(out, &slotAddress, sizeof(slotAddress));
+    out += sizeof(slotAddress);
+
+    // mov reg, [reg + disp32]
+    *out++ = static_cast<std::uint8_t>(0x48 | (reg & 8 ? 5 : 0));
+    *out++ = 0x8b;
+    *out++ = static_cast<std::uint8_t>(0x80 | ((reg & 7) << 3) | (reg & 7));
+    if ((reg & 7) == 4) {
+      *out++ = 0x24; // SIB for rsp/r12 as base
+    }
+    std::int32_t disp32 = static_cast<std::int32_t>(disp);
+    std::memcpy(out, &disp32, sizeof(disp32));
+    out += sizeof(disp32);
+
+    // jmp back
+    if (!jump(out, insn + length) || !jump(insn, stub)) {
+      ++stats.unsupported;
+      return;
+    }
+    std::memset(insn + 5, 0xcc, length - 5);
+
+    stubs += kTlsStubSize;
+    ++stats.stubs;
+  });
+
+  return stats;
 }
 } // namespace
 
@@ -35,13 +566,23 @@ std::size_t rx::thread::getSigAltStackSize() {
 }
 
 void rx::thread::initialize() {
-  // TODO(windows-port): install the vectored exception handler that plays
-  // the role of the SIGSYS/SIGUSR1 handlers.
+  static std::once_flag once;
+  std::call_once(once, [] {
+    guestTlsSlot();
+    rpcsx::host::detail::interruptThreadHook = interruptThreadHook;
+
+    // Registered after setupSigHandlers(), and first in the list, so guest
+    // syscalls never reach the fault reporting.
+    if (AddVectoredExceptionHandler(1, handleGuestException) == nullptr) {
+      fatal("failed to install the guest syscall handler");
+    }
+  });
 }
 
 void rx::thread::deinitialize() {}
 
-// Windows runs exception handlers on the faulting thread's stack, so there is
+// Windows runs exception handlers on the faulting thread's stack and guest
+// syscalls and interrupts move to the host stack of the thread, so there is
 // no alternate signal stack to set up. The buffers are still allocated
 // because callers own and free them.
 void *rx::thread::setupSignalStack(void *address) { return address; }
@@ -50,21 +591,78 @@ void *rx::thread::setupSignalStack() {
   return std::malloc(getSigAltStackSize());
 }
 
-void rx::thread::setupThisThread() {
-  // TODO(windows-port): nothing to enable per thread until guest syscalls are
-  // rewritten at load time.
-}
+void rx::thread::setupThisThread() { currentHostState(); }
 
 bool rx::thread::catchGuestSyscalls() {
-  // TODO(windows-port): guest syscall instructions are rewritten when modules
-  // are loaded instead; nothing to enable per thread.
+  // Guest syscall instructions are rewritten when modules are loaded;
+  // nothing to enable per thread.
   return true;
 }
 
-// TODO(windows-port): no host interrupts are delivered yet (see
-// rpcsx::host::interruptThread), so there is nothing to hold back.
-void rx::thread::blockInterrupts() {}
-void rx::thread::unblockInterrupts() {}
+void rx::thread::blockInterrupts() {
+  currentHostState()->unblocked.store(false);
+}
+
+void rx::thread::unblockInterrupts() {
+  auto state = currentHostState();
+  state->unblocked.store(true);
+  if (orbis::g_currentThread != nullptr) {
+    drainPending(state, orbis::g_currentThread, nullptr, false);
+  }
+}
+
+bool rx::thread::redirectGuestFault(int signo, void *contextRecord,
+                                    std::uint64_t accessType) {
+  auto &cpu = *static_cast<CONTEXT *>(contextRecord);
+  auto thread = orbis::g_currentThread;
+  auto state = tHostState;
+
+  if (thread == nullptr || state == nullptr ||
+      cpu.Rip >= orbis::kMaxAddress ||
+      !thread->tproc->sigActions.contains(signo)) {
+    return false;
+  }
+
+  state->returningToGuest.store(false);
+  state->savedContext.cpu = cpu;
+  state->savedContext.accessType = accessType;
+  state->savedSignal = signo;
+  redirect(cpu, faultEntry, state, state->hostStackTop);
+  return true;
+}
+
+std::size_t rx::thread::guestCodePatchSpace(const void *code,
+                                            std::size_t size) {
+  auto begin = static_cast<std::uint8_t *>(const_cast<void *>(code));
+  std::size_t stubs = 0;
+  forEachTlsRead(begin, begin + size,
+                 [&](std::uint8_t *, std::size_t, int, std::int64_t disp) {
+                   if (disp != 0) {
+                     ++stubs;
+                   }
+                 });
+  return stubs * kTlsStubSize;
+}
+
+void rx::thread::patchGuestCode(void *code, std::size_t size, void *patchSpace,
+                                std::size_t patchSpaceSize) {
+  auto begin = static_cast<std::uint8_t *>(code);
+  auto end = begin + size;
+  auto stubs = static_cast<std::uint8_t *>(patchSpace);
+
+  auto syscalls = patchSyscalls(begin, end);
+  auto tls = patchTlsReads(begin, end, stubs, stubs + patchSpaceSize);
+
+  std::fprintf(stderr,
+               "linker: %p-%p: %zu syscalls, %zu TLS reads rewritten, %zu "
+               "through stubs",
+               code, static_cast<void *>(end), syscalls, tls.patched,
+               tls.stubs);
+  if (tls.unsupported != 0) {
+    std::fprintf(stderr, ", %zu not supported", tls.unsupported);
+  }
+  std::fprintf(stderr, "\n");
+}
 
 void rx::thread::copyContext(orbis::MContext &dst,
                              const rpcsx::host::NativeContext &context) {
@@ -168,5 +766,39 @@ bool rx::thread::invokeSignalHandler(orbis::Thread *thread, int guestSignal,
 
 void rx::thread::invoke(orbis::Thread *thread) {
   orbis::g_currentThread = thread;
-  notImplemented("running guest code");
+  auto state = currentHostState();
+
+  // Syscalls and interrupts run on the stack below this frame, which stays
+  // unused while the thread runs guest code.
+  state->hostStackTop =
+      reinterpret_cast<std::uintptr_t>(__builtin_frame_address(0)) - 4096;
+
+  // Start from the host context for the segment registers and the x87/SSE
+  // control state, then load the guest registers.
+  CONTEXT cpu;
+  RtlCaptureContext(&cpu);
+  auto &guest = rpcsx::host::nativeContext(thread->context)->cpu;
+  cpu.Rax = guest.Rax;
+  cpu.Rbx = guest.Rbx;
+  cpu.Rcx = guest.Rcx;
+  cpu.Rdx = guest.Rdx;
+  cpu.Rsi = guest.Rsi;
+  cpu.Rdi = guest.Rdi;
+  cpu.Rbp = guest.Rbp;
+  cpu.Rsp = guest.Rsp;
+  cpu.R8 = guest.R8;
+  cpu.R9 = guest.R9;
+  cpu.R10 = guest.R10;
+  cpu.R11 = guest.R11;
+  cpu.R12 = guest.R12;
+  cpu.R13 = guest.R13;
+  cpu.R14 = guest.R14;
+  cpu.R15 = guest.R15;
+  cpu.Rip = guest.Rip;
+  cpu.EFlags = guest.EFlags != 0 ? guest.EFlags : 0x202;
+
+  state->unblocked.store(false);
+  state->returningToGuest.store(true);
+  setGuestTls(thread);
+  restoreContext(cpu);
 }

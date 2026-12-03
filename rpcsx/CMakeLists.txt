@@ -108,6 +108,10 @@ if((LINUX OR WIN32) AND WITH_PS4)
     target_link_libraries(rpcsx PRIVATE dbghelp)
     # Reserves guest memory before the C runtime starts (see entry.cpp).
     target_link_options(rpcsx PRIVATE "LINKER:/ENTRY:rpcsxEntry")
+    # Guest syscalls run on the host stack of their thread (see
+    # host/windows/thread.cpp); reserve 16 MiB per thread like the Linux
+    # signal stacks instead of the 1 MiB default.
+    target_link_options(rpcsx PRIVATE "LINKER:/STACK:16777216")
   endif()
 
   # /dev/ajm decodes audio with FFmpeg when the build has it.

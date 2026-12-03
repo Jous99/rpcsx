@@ -7,11 +7,19 @@
 #include <cstdio>
 
 namespace rpcsx::host {
-inline bool interruptThread(ThreadHandle, int value) {
-  // TODO(windows-port): suspend the thread and redirect its context to the
-  // guest signal logic (SuspendThread + SetThreadContext, or a special APC).
-  std::fprintf(stderr, "rpcsx: interruptThread(%d) is not implemented on "
-                       "Windows yet\n",
+namespace detail {
+// Set by rx::thread::initialize(): suspends the thread and runs the guest
+// signal logic on it (what SIGUSR1 does on Linux).
+inline bool (*interruptThreadHook)(ThreadHandle thread, int value) = nullptr;
+} // namespace detail
+
+inline bool interruptThread(ThreadHandle thread, int value) {
+  if (detail::interruptThreadHook != nullptr) {
+    return detail::interruptThreadHook(thread, value);
+  }
+
+  std::fprintf(stderr, "rpcsx: interruptThread(%d) before the guest threads "
+                       "were initialized\n",
                value);
   errno = ENOSYS;
   return false;

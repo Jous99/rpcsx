@@ -3,18 +3,34 @@
 // A vectored exception handler sees them first, like the Linux signal
 // handlers. Accesses to pages watched by the GPU cache are resolved here;
 // everything else is reported and left to the default handling.
-// TODO(windows-port): deliver guest faults to guest signal handlers
-// (rx::thread::invokeSignalHandler) once guest code runs on Windows.
+// Faults of guest code then go to the guest signal handlers, if any.
 
 #include "backtrace.hpp"
 #include "fault.hpp"
 #include "orbis/thread/Thread.hpp"
 #include "rpcsx/host/Context.hpp"
+#include "orbis/ucontext.hpp"
 #include "rpcsx/host/windows/Windows.hpp"
+#include "thread.hpp"
 #include <cinttypes>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <optional>
+
+static std::optional<int> toGuestSigno(DWORD exceptionCode) {
+  switch (exceptionCode) {
+  case EXCEPTION_ACCESS_VIOLATION:
+    return orbis::kSigSegv;
+  case EXCEPTION_ILLEGAL_INSTRUCTION:
+  case EXCEPTION_PRIV_INSTRUCTION:
+    return orbis::kSigIll;
+  case EXCEPTION_INT_DIVIDE_BY_ZERO:
+    return orbis::kSigFpe;
+  default:
+    return std::nullopt;
+  }
+}
 
 static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
   auto record = exception->ExceptionRecord;
@@ -47,6 +63,18 @@ static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
     rpcsx::host::NativeContext context;
     context.cpu = *exception->ContextRecord;
     rx::printStackTrace(&context, orbis::g_currentThread, 2);
+
+    if (auto guestSigno = toGuestSigno(record->ExceptionCode)) {
+      std::uint64_t accessType =
+          record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+                  record->NumberParameters >= 1
+              ? record->ExceptionInformation[0]
+              : 0;
+      if (rx::thread::redirectGuestFault(*guestSigno, exception->ContextRecord,
+                                         accessType)) {
+        return EXCEPTION_CONTINUE_EXECUTION;
+      }
+    }
     break;
   }
 

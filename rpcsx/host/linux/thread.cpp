@@ -428,3 +428,9 @@ void rx::thread::invoke(orbis::Thread *thread) {
   ::setContext(context->uc_mcontext);
   _writefsbase_u64(hostFs);
 }
+
+std::size_t rx::thread::guestCodePatchSpace(const void *, std::size_t) {
+  return 0;
+}
+
+void rx::thread::patchGuestCode(void *, std::size_t, void *, std::size_t) {}

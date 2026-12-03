@@ -60,7 +60,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 | Host | Status |
 |---|---|
 | Linux x86-64 | ✅ Supported. Boots the system software. |
-| Windows x86-64 (native) | 🚧 Port in progress: `rpcsx.exe` builds, but cannot run guest code yet. See the [roadmap](#windows-port-roadmap). |
+| Windows x86-64 (native) | 🚧 Port in progress: `rpcsx.exe` runs the first guest process (mini-syscore) up to the point where it spawns SysCore. See the [roadmap](#windows-port-roadmap). |
 | Windows through WSL2 | ⚠️ Runs the Linux build with software rendering only. |
 | macOS | ❌ Not planned for now. |
 
@@ -154,9 +154,10 @@ The binaries are placed in `build/bin/` (`rpcsx`, `unself`,
 ## Building on Windows
 
 > [!IMPORTANT]
-> The native Windows port builds `rpcsx.exe`, but it cannot run guest code yet:
-> mechanisms that are not ported stop with a "not implemented on Windows yet"
-> message. These steps are for working on the port; see the
+> The native Windows port runs the first guest process (mini-syscore) but
+> cannot create guest processes yet, so the boot stops when SysCore is
+> spawned. Mechanisms that are not ported stop with a "not implemented on
+> Windows yet" message. These steps are for working on the port; see the
 > [roadmap](#windows-port-roadmap) for what is missing.
 
 1. Install Visual Studio 2026 Community with the **Desktop development with
@@ -332,9 +333,9 @@ implementation:
 | Guest thread CPU context | `ucontext_t` | `CONTEXT` | ✅ |
 | Host memory (`rx::mem`) | `mmap` / `mprotect` | `VirtualAlloc` / `VirtualProtect` | ✅ Private memory |
 | Wait/wake on an address (`rx::shared_atomic32`) | `futex` | `WaitOnAddress` | ⚠️ Same process only |
-| Catching guest syscalls | Syscall User Dispatch (`prctl` + `SIGSYS`) | Rewrite each `syscall` instruction when a module is loaded | ❌ |
-| Guest TLS (`fs` base) | `wrfsbase` | Rewrite `fs:` accesses when a module is loaded | ❌ |
-| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers, `SuspendThread` / APCs | ⚠️ GPU cache faults and stack traces (DbgHelp) only |
+| Catching guest syscalls | Syscall User Dispatch (`prctl` + `SIGSYS`) | `syscall` rewritten into `ud2` when a module is loaded; the exception handler moves the thread to the host stack, which runs the syscall and returns with `RtlRestoreContext` | ✅ |
+| Guest TLS (`fs` base) | `wrfsbase` | `mov reg, fs:[0]` rewritten into a read of a TEB TLS slot; other `fs:[disp]` reads jump to stubs placed after the module | ✅ |
+| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers; `SuspendThread` + `SetThreadContext` to suspend threads and deliver guest signals | ⚠️ Untested; a thread waiting inside the host is only interrupted once the wait ends |
 | Guest memory at fixed addresses | 1 TB `memfd` mapped with `MAP_FIXED` | Paging-file sections mapped over placeholders (`VirtualAlloc2`, `MapViewOfFile3`); the guest range is reserved from the entry point | ✅ One process; ❌ shared between processes |
 | Kernel heap shared between processes | `MAP_SHARED` heap inherited through `fork` | Named section mapped at the same address in every process | ❌ |
 | Guest processes | `fork()` | `CreateProcess` of `rpcsx.exe` plus state handoff | ❌ Returns `ENOSYS` |
@@ -349,8 +350,9 @@ Milestones:
 
 1. ✅ **Builds on Windows:** every target compiles with Clang; mechanisms not
    yet ported stop with a clear "not implemented on Windows" message.
-2. **Runs one process:** syscall and TLS rewriting, faults and memory, enough
-   to run a single guest executable.
+2. ✅ **Runs one process:** syscall and TLS rewriting, guest threads, faults
+   and memory. mini-syscore mounts the filesystems and enters normal mode,
+   then stops because it cannot spawn SysCore.
 3. **Boots the system software:** processes, shared kernel heap,
    cross-process waits, files and audio.
 
@@ -393,6 +395,8 @@ Compared to upstream RPCSX:
 - Files, sockets, thread names, process creation and fault handling go
   through the host layer, with Windows implementations; `rpcsx.exe` builds
   with Clang on Windows.
+- Guest code runs on Windows: syscalls and TLS reads are rewritten when a
+  module is loaded (`rx::thread::patchGuestCode`).
 - GPU register and descriptor bitfields keep the same layout under the
   Microsoft ABI.
 
