@@ -197,7 +197,7 @@ using __m128d = double __attribute__((vector_size(16), aligned(16)));
 using __m128 = float __attribute__((vector_size(16), aligned(16)));
 #endif
 
-#ifndef _MSC_VER
+#if !defined(_MSC_VER) || defined(__clang__) // MSVC lacks __int128
 using u128 = __uint128_t;
 using s128 = __int128_t;
 #else
@@ -454,7 +454,7 @@ struct s128 : u128 {
 
 // Optimization for u64*u64=u128
 constexpr u128 u128_from_mul(u64 a, u64 b) {
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
   if (!std::is_constant_evaluated()) {
     u64 hi;
     u128 result = _umul128(a, b, &hi);

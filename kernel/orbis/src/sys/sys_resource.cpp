@@ -1,8 +1,9 @@
+#include "rpcsx/host/Thread.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
 #include "thread/Thread.hpp"
 #include "utils/Logs.hpp"
-#include <sched.h>
+#include <cerrno>
 
 namespace orbis {
 struct rlimit {
@@ -44,38 +45,14 @@ orbis::SysResult orbis::sys_rtprio_thread(Thread *thread, sint function,
       return {};
     }
 
-    int hostPolicy = SCHED_RR;
-    auto prioMin = sched_get_priority_min(hostPolicy);
-    auto prioMax = sched_get_priority_max(hostPolicy);
-    auto hostPriority =
-        (targetThread->prio.prio * (prioMax - prioMin + 1)) / 1000 - prioMin;
-    ::sched_param hostParam{};
-    hostParam.sched_priority = hostPriority;
-    if (pthread_setschedparam(targetThread->getNativeHandle(), hostPolicy,
-                              &hostParam)) {
-
-      auto normPrio = targetThread->prio.prio / 1000.f;
-      hostParam.sched_priority = 0;
-
-      if (normPrio < 0.3f) {
-        hostPolicy = SCHED_BATCH;
-      } else if (normPrio < 0.7f) {
-        hostPolicy = SCHED_OTHER;
-      } else {
-        hostPolicy = SCHED_IDLE;
-      }
-
-      if (pthread_setschedparam(targetThread->getNativeHandle(), hostPolicy,
-                                &hostParam)) {
-        ORBIS_LOG_ERROR(
-            __FUNCTION__, "failed to set host priority", hostPriority,
-            targetThread->prio.prio, targetThread->prio.type, errno,
-            targetThread->getNativeHandle(), prioMin, prioMax, errno);
-      }
+    if (rpcsx::host::setThreadPriority(targetThread->getNativeHandle(),
+                                       targetThread->prio.prio)) {
+      ORBIS_LOG_ERROR(__FUNCTION__, "set host priority", targetThread->tid,
+                      targetThread->prio.prio, targetThread->prio.type);
     } else {
-      ORBIS_LOG_ERROR(__FUNCTION__, "set host priority", hostPriority,
+      ORBIS_LOG_ERROR(__FUNCTION__, "failed to set host priority",
                       targetThread->tid, targetThread->prio.prio,
-                      targetThread->prio.type, prioMin, prioMax);
+                      targetThread->prio.type, errno);
     }
   }
   return {};

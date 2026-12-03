@@ -140,12 +140,20 @@ int shared_atomic32::notify_n(int count) const {
   return result;
 }
 #elif defined(_WIN32)
-#include <cmath>
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <algorithm>
+#include <limits>
 #include <windows.h>
 
+#pragma comment(lib, "Synchronization.lib")
+
+// TODO(windows-port): WaitOnAddress only wakes threads of the same process.
+// Guest processes share kernel objects across host processes, so this needs a
+// cross-process wait before multi-process guests can work on Windows.
 std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
                                      std::chrono::microseconds usec_timeout) {
-
   bool useTimeout = usec_timeout != std::chrono::microseconds::max();
 
   bool unblock = (!useTimeout || usec_timeout.count() > 1000) &&
@@ -157,25 +165,19 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
     }
   }
 
-  BOOL result = WaitOnAddress(
-      this, &oldValue, sizeof(std::uint32_t),
-      useTimeout
-          ? std::chrono::duration_cast<std::chrono::milliseconds>(usec_timeout)
-                .count()
-          : INFINITY);
-
-  DWORD error = 0;
-  if (!result) {
-    error = GetLastError();
-  } else {
-    if (load(std::memory_order::relaxed) == oldValue) {
-      error = ERROR_ALERTED; // dummy error
-    }
+  DWORD timeoutMs = INFINITE;
+  if (useTimeout) {
+    auto ms = std::chrono::ceil<std::chrono::milliseconds>(usec_timeout).count();
+    timeoutMs = static_cast<DWORD>(
+        std::min<long long>(ms, static_cast<long long>(INFINITE - 1)));
   }
+
+  BOOL result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t), timeoutMs);
+  DWORD error = result ? ERROR_SUCCESS : GetLastError();
 
   if (unblock) {
     if (!g_scopedUnblock(false)) {
-      if (result != TRUE) {
+      if (!result) {
         return std::errc::interrupted;
       }
 
@@ -183,23 +185,32 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
     }
   }
 
-  if (error == ERROR_TIMEOUT) {
-    return std::errc::timed_out;
+  if (!result) {
+    return error == ERROR_TIMEOUT ? std::errc::timed_out
+                                  : std::errc::resource_unavailable_try_again;
   }
 
-  return std::errc::resource_unavailable_try_again;
+  // WaitOnAddress may return spuriously, like FUTEX_WAIT.
+  if (load(std::memory_order::relaxed) == oldValue) {
+    return std::errc::resource_unavailable_try_again;
+  }
+
+  return {};
 }
 
 int shared_atomic32::notify_n(int count) const {
-  if (count == 1) {
-    WakeByAddressSingle(const_cast<shared_atomic32 *>(this));
-  } else if (count == std::numeric_limits<int>::max()) {
-    WakeByAddressAll(const_cast<shared_atomic32 *>(this));
-  } else {
-    for (int i = 0; i < count; ++i) {
-      WakeByAddressSingle(const_cast<shared_atomic32 *>(this));
-    }
+  auto address = const_cast<shared_atomic32 *>(this);
+
+  if (count == std::numeric_limits<int>::max()) {
+    WakeByAddressAll(address);
+    return count;
   }
+
+  for (int i = 0; i < count; ++i) {
+    WakeByAddressSingle(address);
+  }
+
+  return count;
 }
 #else
 #error Unimplemented atomic for this platform

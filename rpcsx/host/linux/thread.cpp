@@ -160,7 +160,7 @@ std::size_t rx::thread::getSigAltStackSize() {
 }
 
 bool rx::thread::invokeSignalHandler(orbis::Thread *thread, int guestSignal,
-                                     ucontext_t *context) {
+                                     rpcsx::host::NativeContext *context) {
   auto it = thread->tproc->sigActions.find(guestSignal);
 
   if (it == thread->tproc->sigActions.end()) {
@@ -204,7 +204,9 @@ bool rx::thread::invokeSignalHandler(orbis::Thread *thread, int guestSignal,
   return true;
 }
 
-void rx::thread::copyContext(orbis::MContext &dst, const mcontext_t &src) {
+void rx::thread::copyContext(orbis::MContext &dst,
+                             const rpcsx::host::NativeContext &context) {
+  auto &src = context.uc_mcontext;
   // dst.onstack = src.gregs[REG_ONSTACK];
   dst.rdi = src.gregs[REG_RDI];
   dst.rsi = src.gregs[REG_RSI];
@@ -249,13 +251,13 @@ void rx::thread::copyContext(orbis::MContext &dst, const mcontext_t &src) {
 }
 
 void rx::thread::copyContext(orbis::Thread *thread, orbis::UContext &dst,
-                             const ucontext_t &src) {
+                             const rpcsx::host::NativeContext &src) {
   dst = {};
   dst.stack.sp = thread->stackStart;
   dst.stack.size = (char *)thread->stackEnd - (char *)thread->stackStart;
   dst.stack.align = 16;
   dst.sigmask = thread->sigMask;
-  copyContext(dst.mcontext, src.uc_mcontext);
+  copyContext(dst.mcontext, src);
 }
 
 void rx::thread::setContext(orbis::Thread *thread, const orbis::UContext &src) {
@@ -379,10 +381,38 @@ void rx::thread::setupThisThread() {
     std::exit(-1);
   }
 
-  if (prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
-            (void *)orbis::kMaxAddress, ~0ull - orbis::kMaxAddress, nullptr)) {
+  if (!catchGuestSyscalls()) {
     perror("prctl failed\n");
     std::exit(-1);
+  }
+}
+
+bool rx::thread::catchGuestSyscalls() {
+  // Syscalls made from code below kMaxAddress (the guest) raise SIGSYS.
+  return prctl(PR_SET_SYSCALL_USER_DISPATCH, PR_SYS_DISPATCH_ON,
+               (void *)orbis::kMaxAddress, ~0ull - orbis::kMaxAddress,
+               nullptr) == 0;
+}
+
+void rx::thread::blockInterrupts() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  sigaddset(&set, SIGSYS);
+  if (pthread_sigmask(SIG_BLOCK, &set, nullptr)) {
+    perror("pthread_sigmask block");
+    std::abort();
+  }
+}
+
+void rx::thread::unblockInterrupts() {
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  sigaddset(&set, SIGSYS);
+  if (pthread_sigmask(SIG_UNBLOCK, &set, nullptr)) {
+    perror("pthread_sigmask unblock");
+    std::abort();
   }
 }
 
@@ -398,3 +428,9 @@ void rx::thread::invoke(orbis::Thread *thread) {
   ::setContext(context->uc_mcontext);
   _writefsbase_u64(hostFs);
 }
+
+std::size_t rx::thread::guestCodePatchSpace(const void *, std::size_t) {
+  return 0;
+}
+
+void rx::thread::patchGuestCode(void *, std::size_t, void *, std::size_t) {}

@@ -309,7 +309,7 @@ void Cache::ShaderResources::loadResources(
     }
 
     auto info = computeSurfaceInfo(
-        getDefaultTileModes()[tbuffer.tiling_idx], tbuffer.type, tbuffer.dfmt,
+        getDefaultTileModes()[tbuffer.tiling_idx], tbuffer.type, gnm::DataFormat(tbuffer.dfmt),
         tbuffer.width + 1, tbuffer.height + 1, tbuffer.depth + 1,
         tbuffer.pitch + 1, 0, tbuffer.last_array + 1, 0, tbuffer.last_level + 1,
         tbuffer.pow2pad != 0);
@@ -375,7 +375,7 @@ void Cache::ShaderResources::loadResources(
     {
       auto textureInfo = computeSurfaceInfo(
           getDefaultTileModes()[tbuffer.tiling_idx], tbuffer.type,
-          tbuffer.dfmt, tbuffer.width + 1, tbuffer.height + 1,
+          gnm::DataFormat(tbuffer.dfmt), tbuffer.width + 1, tbuffer.height + 1,
           tbuffer.depth + 1, tbuffer.pitch + 1, 0, tbuffer.last_array + 1, 0,
           tbuffer.last_level + 1, tbuffer.pow2pad != 0);
       requireReadable(cacheTag, "texture", tbuffer.address(),
@@ -1223,8 +1223,8 @@ ImageViewKey ImageViewKey::createFrom(const gnm::TBuffer &tbuffer) {
       .readAddress = tbuffer.address(),
       .writeAddress = tbuffer.address(),
       .type = tbuffer.type,
-      .dfmt = tbuffer.dfmt,
-      .nfmt = tbuffer.nfmt,
+      .dfmt = gnm::DataFormat(tbuffer.dfmt),
+      .nfmt = gnm::NumericFormat(tbuffer.nfmt),
       .tileMode = getDefaultTileModes()[tbuffer.tiling_idx],
       .extent =
           {
@@ -1280,8 +1280,8 @@ ImageKey ImageKey::createFrom(const gnm::TBuffer &tbuffer) {
       .readAddress = tbuffer.address(),
       .writeAddress = tbuffer.address(),
       .type = tbuffer.type,
-      .dfmt = tbuffer.dfmt,
-      .nfmt = tbuffer.nfmt,
+      .dfmt = gnm::DataFormat(tbuffer.dfmt),
+      .nfmt = gnm::NumericFormat(tbuffer.nfmt),
       .tileMode = getDefaultTileModes()[tbuffer.tiling_idx],
       .extent =
           {
@@ -1322,7 +1322,7 @@ ImageBufferKey ImageBufferKey::createFrom(const gnm::TBuffer &tbuffer) {
   return {
       .address = tbuffer.address(),
       .type = tbuffer.type,
-      .dfmt = tbuffer.dfmt,
+      .dfmt = gnm::DataFormat(tbuffer.dfmt),
       .tileMode = getDefaultTileModes()[tbuffer.tiling_idx],
       .extent =
           {

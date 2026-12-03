@@ -7,6 +7,16 @@
 #include <type_traits>
 
 namespace amdgpu {
+// The Microsoft ABI only packs adjacent bit-fields whose declared types have
+// the same size, so a `bool` flag between `std::uint32_t` fields would start a
+// new storage unit there and make the register wider than 32 bits. Flags use a
+// 32-bit type on that ABI and stay `bool` elsewhere.
+#ifdef _MSC_VER
+using RegBool = std::uint32_t;
+#else
+using RegBool = bool;
+#endif
+
 enum class Engine {
   ME,
   PFP,
@@ -334,11 +344,11 @@ struct VgtShaderStagesEn {
   union {
     struct {
       LsStage lsEn : 2;
-      bool hsEn : 1;
+      RegBool hsEn : 1;
       EsStage esEn : 2;
-      bool gsEn : 1;
+      RegBool gsEn : 1;
       VsStage vsEn : 2;
-      bool dynamicHs : 1;
+      RegBool dynamicHs : 1;
     };
     std::uint32_t raw;
   };
@@ -352,18 +362,18 @@ struct FbInfo {
 struct DbDepthControl {
   union {
     struct {
-      bool stencilEnable : 1;
-      bool depthEnable : 1;
-      bool depthWriteEnable : 1;
-      bool depthBoundsEnable : 1;
+      RegBool stencilEnable : 1;
+      RegBool depthEnable : 1;
+      RegBool depthWriteEnable : 1;
+      RegBool depthBoundsEnable : 1;
       gnm::CompareFunc zFunc : 3;
-      bool backFaceEnable : 1;
+      RegBool backFaceEnable : 1;
       gnm::CompareFunc stencilFunc : 3;
       std::uint32_t : 9;
       gnm::CompareFunc stencilFuncBackFace : 3;
       std::uint32_t : 7;
-      bool enableColorWritesOnDepthFail : 1;
-      bool disableColorWritesOnDepthPass : 1;
+      RegBool enableColorWritesOnDepthFail : 1;
+      RegBool disableColorWritesOnDepthPass : 1;
     };
 
     std::uint32_t raw;
@@ -378,11 +388,11 @@ struct DbZInfo {
       std::uint32_t : 16;
       std::uint32_t tileModeIndex : 3;
       std::uint32_t : 4;
-      bool allowExpClear : 1;
+      RegBool allowExpClear : 1;
       std::uint32_t readSize : 1; // 0 - 256 bit, 1 - 512 bit
-      bool tileSurfaceEnable : 1;
+      RegBool tileSurfaceEnable : 1;
       std::uint32_t : 1;
-      bool zRangePrecision : 1;
+      RegBool zRangePrecision : 1;
     };
 
     std::uint32_t raw;
@@ -410,14 +420,14 @@ struct DbDepthSize {
 struct DbRenderControl {
   union {
     struct {
-      bool depthClearEnable : 1;
-      bool stencilClearEnable : 1;
-      bool depthCopy : 1;
-      bool stencilCopy : 1;
-      bool resummarizeEnable : 1;
-      bool stencilCompressDisable : 1;
-      bool depthCompressDisable : 1;
-      bool copyCentroid : 1;
+      RegBool depthClearEnable : 1;
+      RegBool stencilClearEnable : 1;
+      RegBool depthCopy : 1;
+      RegBool stencilCopy : 1;
+      RegBool resummarizeEnable : 1;
+      RegBool stencilCompressDisable : 1;
+      RegBool depthCompressDisable : 1;
+      RegBool copyCentroid : 1;
       std::uint32_t copySample : 4;
     };
 
@@ -431,8 +441,8 @@ struct DbDepthView {
       std::uint32_t sliceStart : 11;
       std::uint32_t : 2;
       std::uint32_t sliceMax : 11;
-      bool zReadOnly : 1;
-      bool stencilReadOnly : 1;
+      RegBool zReadOnly : 1;
+      RegBool stencilReadOnly : 1;
     };
 
     std::uint32_t raw;
@@ -450,9 +460,9 @@ struct CbBlendControl {
       gnm::BlendFunc alphaCombFcn : 3;
       gnm::BlendMultiplier alphaDstBlend : 5;
 
-      bool separateAlphaBlend : 1;
-      bool enable : 1;
-      bool disableRop3 : 1;
+      RegBool separateAlphaBlend : 1;
+      RegBool enable : 1;
+      RegBool disableRop3 : 1;
     };
 
     std::uint32_t raw;
@@ -462,21 +472,21 @@ struct CbBlendControl {
 struct PaSuScModeCntl {
   union {
     struct {
-      bool cullFront : 1;
-      bool cullBack : 1;
+      RegBool cullFront : 1;
+      RegBool cullBack : 1;
       gnm::Face face : 1;
       gnm::PolyMode polyMode : 2;
       gnm::PolyModePtype polyModeFrontPtype : 3;
       gnm::PolyModePtype polyModeBackPtype : 3;
-      bool polyOffsetFrontEnable : 1;
-      bool polyOffsetBackEnable : 1;
-      bool polyOffsetParaEnable : 1;
+      RegBool polyOffsetFrontEnable : 1;
+      RegBool polyOffsetBackEnable : 1;
+      RegBool polyOffsetParaEnable : 1;
       std::uint32_t : 2;
-      bool vtxWindowOffsetEnable : 1;
+      RegBool vtxWindowOffsetEnable : 1;
       std::uint32_t : 2;
-      bool provokingVtxLast : 1;
-      bool perspCorrDis : 1;
-      bool multiPrimIbEna : 1;
+      RegBool provokingVtxLast : 1;
+      RegBool perspCorrDis : 1;
+      RegBool multiPrimIbEna : 1;
     };
 
     std::uint32_t raw;
@@ -486,7 +496,7 @@ struct PaSuScModeCntl {
 struct PaSuVtxCntl {
   union {
     struct {
-      bool pixCenterHalf : 1;
+      RegBool pixCenterHalf : 1;
       gnm::RoundMode roundMode : 2;
       gnm::QuantMode quantMode : 3;
     };
@@ -498,29 +508,29 @@ struct PaSuVtxCntl {
 struct SpiPsInput {
   union {
     struct {
-      bool perspSampleEna : 1;
-      bool perspCenterEna : 1;
-      bool perspCentroidEna : 1;
-      bool perspPullModelEna : 1;
-      bool linearSampleEna : 1;
-      bool linearCenterEna : 1;
-      bool linearCentroidEna : 1;
-      bool lineStippleTexEna : 1;
-      bool posXFloatEna : 1;
-      bool posYFloatEna : 1;
-      bool posZFloatEna : 1;
-      bool posWFloatEna : 1;
-      bool frontFaceEna : 1;
-      bool ancillaryEna : 1;
-      bool sampleCoverageEna : 1;
-      bool posFixedPtEna : 1;
+      RegBool perspSampleEna : 1;
+      RegBool perspCenterEna : 1;
+      RegBool perspCentroidEna : 1;
+      RegBool perspPullModelEna : 1;
+      RegBool linearSampleEna : 1;
+      RegBool linearCenterEna : 1;
+      RegBool linearCentroidEna : 1;
+      RegBool lineStippleTexEna : 1;
+      RegBool posXFloatEna : 1;
+      RegBool posYFloatEna : 1;
+      RegBool posZFloatEna : 1;
+      RegBool posWFloatEna : 1;
+      RegBool frontFaceEna : 1;
+      RegBool ancillaryEna : 1;
+      RegBool sampleCoverageEna : 1;
+      RegBool posFixedPtEna : 1;
     };
 
     std::uint32_t raw;
   };
 };
 
-enum class SpiPsDefaultVal : std::uint8_t {
+enum class SpiPsDefaultVal : std::uint32_t {
   X0_Y0_Z0_W0,
   X0_Y0_Z0_W1,
   X1_Y1_Z1_W0,
@@ -531,13 +541,13 @@ struct SpiPsInputCntl {
   union {
     struct {
       std::uint32_t offset : 4;
-      bool useDefaultVal : 1;
+      RegBool useDefaultVal : 1;
       std::uint32_t : 3;
       SpiPsDefaultVal defaultVal : 2;
-      bool flatShade : 1;
+      RegBool flatShade : 1;
       std::uint32_t : 2;
       std::uint32_t cylWrap : 4;
-      bool ptSpriteTex : 1;
+      RegBool ptSpriteTex : 1;
     };
 
     std::uint32_t raw;
@@ -603,13 +613,13 @@ struct Registers {
         std::uint32_t raw;
 
         struct {
-          bool scratchEn : 1;
+          RegBool scratchEn : 1;
           std::uint32_t userSgpr : 5;
-          bool trapPresent : 1;
-          bool tgIdXEn : 1;
-          bool tgIdYEn : 1;
-          bool tgIdZEn : 1;
-          bool tgSizeEn : 1;
+          RegBool trapPresent : 1;
+          RegBool tgIdXEn : 1;
+          RegBool tgIdYEn : 1;
+          RegBool tgIdZEn : 1;
+          RegBool tgSizeEn : 1;
           std::uint32_t tidIgCompCount : 2;
           std::uint32_t : 2;
           std::uint32_t ldsSize : 9;

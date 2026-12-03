@@ -1,0 +1,287 @@
+<Window x:Class="RpcsxLauncher.MainWindow"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="clr-namespace:RpcsxLauncher"
+        Title="RPCSX Launcher" Width="1280" Height="760" MinWidth="960" MinHeight="600"
+        WindowStyle="None" ResizeMode="CanResize" WindowStartupLocation="CenterScreen"
+        Background="#050B1E" FontFamily="{StaticResource UiFont}" Foreground="{StaticResource Text}"
+        PreviewKeyDown="OnPreviewKeyDown">
+
+  <WindowChrome.WindowChrome>
+    <WindowChrome CaptionHeight="48" ResizeBorderThickness="6" GlassFrameThickness="0"
+                  CornerRadius="0" UseAeroCaptionButtons="False"/>
+  </WindowChrome.WindowChrome>
+
+  <Window.Resources>
+    <!-- Home screen tile: grows and glows when selected. -->
+    <Style x:Key="TileContainer" TargetType="ListBoxItem">
+      <Setter Property="FocusVisualStyle" Value="{x:Null}"/>
+      <Setter Property="VerticalAlignment" Value="Bottom"/>
+      <Setter Property="Margin" Value="9,0"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="ListBoxItem">
+            <Grid x:Name="Host">
+              <Grid.LayoutTransform>
+                <ScaleTransform ScaleX="1" ScaleY="1"/>
+              </Grid.LayoutTransform>
+              <Border x:Name="Glow" CornerRadius="9" Margin="-4" BorderBrush="#F2F6FF"
+                      BorderThickness="2.5" Opacity="0">
+                <Border.Effect>
+                  <DropShadowEffect Color="#8FC2FF" BlurRadius="30" ShadowDepth="0" Opacity="0.95"/>
+                </Border.Effect>
+              </Border>
+              <ContentPresenter/>
+            </Grid>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsSelected" Value="True">
+                <Trigger.EnterActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="Host" To="1.42" Duration="0:0:0.22"
+                                       Storyboard.TargetProperty="(FrameworkElement.LayoutTransform).(ScaleTransform.ScaleX)">
+                        <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                      <DoubleAnimation Storyboard.TargetName="Host" To="1.42" Duration="0:0:0.22"
+                                       Storyboard.TargetProperty="(FrameworkElement.LayoutTransform).(ScaleTransform.ScaleY)">
+                        <DoubleAnimation.EasingFunction><CubicEase EasingMode="EaseOut"/></DoubleAnimation.EasingFunction>
+                      </DoubleAnimation>
+                      <DoubleAnimation Storyboard.TargetName="Glow" Storyboard.TargetProperty="Opacity"
+                                       To="1" Duration="0:0:0.22"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.EnterActions>
+                <Trigger.ExitActions>
+                  <BeginStoryboard>
+                    <Storyboard>
+                      <DoubleAnimation Storyboard.TargetName="Host" To="1" Duration="0:0:0.18"
+                                       Storyboard.TargetProperty="(FrameworkElement.LayoutTransform).(ScaleTransform.ScaleX)"/>
+                      <DoubleAnimation Storyboard.TargetName="Host" To="1" Duration="0:0:0.18"
+                                       Storyboard.TargetProperty="(FrameworkElement.LayoutTransform).(ScaleTransform.ScaleY)"/>
+                      <DoubleAnimation Storyboard.TargetName="Glow" Storyboard.TargetProperty="Opacity"
+                                       To="0" Duration="0:0:0.18"/>
+                    </Storyboard>
+                  </BeginStoryboard>
+                </Trigger.ExitActions>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+
+    <DataTemplate x:Key="TileTemplate" DataType="{x:Type local:GameEntry}">
+      <Border Width="128" Height="128" CornerRadius="7" Background="{Binding TileFill}">
+        <Border.Effect>
+          <DropShadowEffect Color="Black" BlurRadius="18" ShadowDepth="4" Opacity="0.45"/>
+        </Border.Effect>
+        <TextBlock x:Name="Glyph" Text="{Binding Glyph}" FontFamily="{StaticResource IconFont}"
+                   FontSize="46" Foreground="#F2F6FF" HorizontalAlignment="Center"
+                   VerticalAlignment="Center"/>
+      </Border>
+      <DataTemplate.Triggers>
+        <DataTrigger Binding="{Binding HasGlyph}" Value="False">
+          <Setter TargetName="Glyph" Property="Visibility" Value="Collapsed"/>
+        </DataTrigger>
+      </DataTemplate.Triggers>
+    </DataTemplate>
+  </Window.Resources>
+
+  <Grid ClipToBounds="True">
+    <!-- Background: gradient, selected game's art, soft waves. -->
+    <Rectangle>
+      <Rectangle.Fill>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+          <GradientStop Color="#0E2A66" Offset="0"/>
+          <GradientStop Color="#071A47" Offset="0.45"/>
+          <GradientStop Color="#040B22" Offset="1"/>
+        </LinearGradientBrush>
+      </Rectangle.Fill>
+    </Rectangle>
+    <Image x:Name="BackdropA" Stretch="UniformToFill" Opacity="0"/>
+    <Image x:Name="BackdropB" Stretch="UniformToFill" Opacity="0"/>
+    <Rectangle IsHitTestVisible="False">
+      <Rectangle.Fill>
+        <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+          <GradientStop Color="#99040B22" Offset="0"/>
+          <GradientStop Color="#33040B22" Offset="0.35"/>
+          <GradientStop Color="#CC040B22" Offset="1"/>
+        </LinearGradientBrush>
+      </Rectangle.Fill>
+    </Rectangle>
+    <!-- A Canvas, because a Grid would clip each wave to one window width. -->
+    <Canvas x:Name="WaveLayer" IsHitTestVisible="False"/>
+
+    <Grid>
+      <Grid.RowDefinitions>
+        <RowDefinition Height="48"/>
+        <RowDefinition Height="*"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="Auto"/>
+        <RowDefinition Height="1.3*"/>
+        <RowDefinition Height="Auto"/>
+      </Grid.RowDefinitions>
+
+      <!-- Top bar -->
+      <Grid Grid.Row="0" Margin="24,0,6,0">
+        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="RPCSX" FontSize="15" FontWeight="SemiBold" Opacity="0.9"/>
+          <TextBlock x:Name="LibraryCount" Margin="14,0,0,0" FontSize="13"
+                     Foreground="{StaticResource TextDim}" VerticalAlignment="Center"/>
+        </StackPanel>
+        <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" VerticalAlignment="Center">
+          <TextBlock x:Name="Clock" FontSize="16" VerticalAlignment="Center" Margin="0,0,14,0"/>
+          <Button Style="{StaticResource IconButton}" Content="&#xE72C;" ToolTip="Rescan games"
+                  Click="OnRescanClick" WindowChrome.IsHitTestVisibleInChrome="True"/>
+          <Button Style="{StaticResource IconButton}" Content="&#xE713;" ToolTip="Settings"
+                  Click="OnSettingsClick" WindowChrome.IsHitTestVisibleInChrome="True"/>
+          <Rectangle Width="1" Height="18" Fill="#33FFFFFF" Margin="8,0"/>
+          <Button Style="{StaticResource IconButton}" Content="&#xE921;" FontSize="11"
+                  Click="OnMinimizeClick" WindowChrome.IsHitTestVisibleInChrome="True"/>
+          <Button Style="{StaticResource IconButton}" Content="&#xE922;" FontSize="11"
+                  Click="OnMaximizeClick" WindowChrome.IsHitTestVisibleInChrome="True"/>
+          <Button Style="{StaticResource IconButton}" Content="&#xE8BB;" FontSize="11"
+                  Click="OnCloseClick" WindowChrome.IsHitTestVisibleInChrome="True"/>
+        </StackPanel>
+      </Grid>
+
+      <!-- Tiles -->
+      <ListBox x:Name="Tiles" Grid.Row="2" Margin="62,0,0,0" Height="214"
+               Background="Transparent" BorderThickness="0"
+               ItemContainerStyle="{StaticResource TileContainer}"
+               ItemTemplate="{StaticResource TileTemplate}"
+               SelectionChanged="OnSelectionChanged"
+               MouseDoubleClick="OnTileDoubleClick">
+        <ListBox.Template>
+          <ControlTemplate TargetType="ListBox">
+            <ScrollViewer x:Name="Scroller" HorizontalScrollBarVisibility="Hidden"
+                          VerticalScrollBarVisibility="Disabled" CanContentScroll="False"
+                          Focusable="False">
+              <ItemsPresenter/>
+            </ScrollViewer>
+          </ControlTemplate>
+        </ListBox.Template>
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate>
+            <StackPanel Orientation="Horizontal" Margin="0,0,400,22"/>
+          </ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+      </ListBox>
+
+      <!-- Selected entry -->
+      <StackPanel x:Name="Info" Grid.Row="3" Margin="74,10,74,0">
+        <TextBlock x:Name="InfoTitle" FontSize="38" FontWeight="Light" TextTrimming="CharacterEllipsis"/>
+        <TextBlock x:Name="InfoSubtitle" FontSize="15" Margin="2,4,0,0"
+                   Foreground="{StaticResource TextDim}" TextTrimming="CharacterEllipsis"/>
+        <StackPanel Orientation="Horizontal" Margin="0,22,0,0">
+          <Button x:Name="ActionButton" Style="{StaticResource PrimaryButton}" Click="OnActionClick">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock x:Name="ActionGlyph" FontFamily="{StaticResource IconFont}" FontSize="14"
+                         VerticalAlignment="Center" Margin="0,0,10,0"/>
+              <TextBlock x:Name="ActionText"/>
+            </StackPanel>
+          </Button>
+          <Button x:Name="FolderButton" Style="{StaticResource PillButton}" Margin="12,0,0,0"
+                  Click="OnOpenFolderClick">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock Text="&#xE838;" FontFamily="{StaticResource IconFont}" FontSize="14"
+                         VerticalAlignment="Center" Margin="0,0,10,0"/>
+              <TextBlock Text="Open folder"/>
+            </StackPanel>
+          </Button>
+        </StackPanel>
+      </StackPanel>
+
+      <!-- Controls hint -->
+      <StackPanel Grid.Row="5" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,0,28,20"
+                  TextElement.FontSize="13" TextElement.Foreground="{StaticResource TextDim}">
+        <Border CornerRadius="4" BorderBrush="#55FFFFFF" BorderThickness="1" Padding="6,1">
+          <TextBlock Text="Enter / A"/>
+        </Border>
+        <TextBlock Text="Start" Margin="7,0,20,0" VerticalAlignment="Center"/>
+        <Border CornerRadius="4" BorderBrush="#55FFFFFF" BorderThickness="1" Padding="6,1">
+          <TextBlock Text="S / Y"/>
+        </Border>
+        <TextBlock Text="Settings" Margin="7,0,20,0" VerticalAlignment="Center"/>
+        <Border CornerRadius="4" BorderBrush="#55FFFFFF" BorderThickness="1" Padding="6,1">
+          <TextBlock Text="Esc / B"/>
+        </Border>
+        <TextBlock Text="Back" Margin="7,0,0,0" VerticalAlignment="Center"/>
+      </StackPanel>
+    </Grid>
+
+    <!-- Settings -->
+    <Grid x:Name="SettingsOverlay" Background="#B3020818" Visibility="Collapsed">
+      <Border Width="720" VerticalAlignment="Center" CornerRadius="14" Background="{StaticResource Panel}"
+              BorderBrush="{StaticResource PanelBorder}" BorderThickness="1" Padding="32,26">
+        <StackPanel>
+          <TextBlock Text="Settings" FontSize="28" FontWeight="Light"/>
+
+          <TextBlock Style="{StaticResource FieldLabel}" Text="Emulator (rpcsx.exe)"/>
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Style="{StaticResource PillButton}" Content="Browse"
+                    Padding="16,7" FontSize="14" Margin="10,0,0,0" Click="OnBrowseRpcsxClick"/>
+            <TextBox x:Name="RpcsxPathBox"/>
+          </DockPanel>
+
+          <TextBlock Style="{StaticResource FieldLabel}" Text="PS4 firmware folder (decrypted system software dump)"/>
+          <DockPanel>
+            <Button DockPanel.Dock="Right" Style="{StaticResource PillButton}" Content="Browse"
+                    Padding="16,7" FontSize="14" Margin="10,0,0,0" Click="OnBrowseFirmwareClick"/>
+            <TextBox x:Name="FirmwarePathBox"/>
+          </DockPanel>
+
+          <TextBlock Style="{StaticResource FieldLabel}" Text="Game folders"/>
+          <DockPanel>
+            <StackPanel DockPanel.Dock="Right" Margin="10,0,0,0">
+              <Button Style="{StaticResource PillButton}" Content="Add" Padding="16,7" FontSize="14"
+                      Click="OnAddFolderClick"/>
+              <Button Style="{StaticResource PillButton}" Content="Remove" Padding="16,7" FontSize="14"
+                      Margin="0,8,0,0" Click="OnRemoveFolderClick"/>
+            </StackPanel>
+            <ListBox x:Name="FolderListBox" Style="{StaticResource FolderList}"/>
+          </DockPanel>
+
+          <TextBlock Style="{StaticResource FieldLabel}" Text="Extra arguments (for example --trace)"/>
+          <TextBox x:Name="ExtraArgumentsBox"/>
+
+          <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,26,0,0">
+            <Button Style="{StaticResource PillButton}" Content="Cancel" Click="OnSettingsCancelClick"/>
+            <Button Style="{StaticResource PrimaryButton}" Content="Save" Margin="12,0,0,0"
+                    Click="OnSettingsSaveClick"/>
+          </StackPanel>
+        </StackPanel>
+      </Border>
+    </Grid>
+
+    <!-- Emulator output -->
+    <Grid x:Name="RunOverlay" Background="#CC020818" Visibility="Collapsed">
+      <Border Margin="60,70" CornerRadius="14" Background="{StaticResource Panel}"
+              BorderBrush="{StaticResource PanelBorder}" BorderThickness="1" Padding="28,22">
+        <DockPanel>
+          <DockPanel DockPanel.Dock="Top" Margin="0,0,0,14">
+            <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center">
+              <Button x:Name="StopButton" Style="{StaticResource PillButton}" Click="OnStopClick">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock Text="&#xE71A;" FontFamily="{StaticResource IconFont}" FontSize="13"
+                             VerticalAlignment="Center" Margin="0,0,9,0"/>
+                  <TextBlock Text="Stop"/>
+                </StackPanel>
+              </Button>
+              <Button x:Name="CloseRunButton" Style="{StaticResource PillButton}" Content="Close"
+                      Margin="10,0,0,0" Click="OnCloseRunClick"/>
+            </StackPanel>
+            <StackPanel>
+              <TextBlock x:Name="RunTitle" FontSize="24" FontWeight="Light" TextTrimming="CharacterEllipsis"/>
+              <TextBlock x:Name="RunStatus" FontSize="13" Foreground="{StaticResource TextDim}" Margin="1,3,0,0"/>
+            </StackPanel>
+          </DockPanel>
+          <TextBox x:Name="LogBox" IsReadOnly="True" FontFamily="{StaticResource MonoFont}" FontSize="12.5"
+                   TextWrapping="NoWrap" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Auto"
+                   Background="#66000000" Padding="12,10"/>
+        </DockPanel>
+      </Border>
+    </Grid>
+  </Grid>
+</Window>

@@ -3,7 +3,6 @@
 #include "thread/Process.hpp"
 #include "thread/ProcessOps.hpp"
 #include <cstdlib>
-#include <unistd.h>
 
 orbis::SysResult orbis::sys_fork(Thread *thread) {
   if (auto fork = thread->tproc->ops->fork) {

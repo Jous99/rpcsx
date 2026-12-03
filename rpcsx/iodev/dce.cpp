@@ -9,6 +9,7 @@
 #include "orbis/thread/Process.hpp"
 #include "orbis/thread/Thread.hpp"
 #include "orbis/utils/Logs.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "rx/die.hpp"
 #include "rx/mem.hpp"
 #include "rx/watchdog.hpp"
@@ -16,7 +17,6 @@
 #include <cstdio>
 #include <cstring>
 #include <mutex>
-#include <sys/mman.h>
 
 static constexpr auto kDceControlMemoryOffset = 0;
 static constexpr auto kDceControlMemorySize = 0x10000;
@@ -146,7 +146,7 @@ struct ResolutionStatus {
 
 static void runBridge(int vmId) {
   std::thread{[=] {
-    pthread_setname_np(pthread_self(), "Bridge");
+    rpcsx::host::setCurrentThreadName("Bridge");
 
     auto gpu = amdgpu::DeviceCtl{orbis::g_context->gpuDevice};
     auto &gpuCtx = gpu.getContext();
@@ -190,23 +190,23 @@ static void runBridge(int vmId) {
         int prot = 0;
 
         if (origVmProt & vm::kMapProtCpuRead) {
-          prot |= PROT_READ;
+          prot |= rx::mem::kProtRead;
         }
         if (origVmProt & vm::kMapProtCpuWrite) {
-          prot |= PROT_WRITE;
+          prot |= rx::mem::kProtWrite;
         }
         if (origVmProt & vm::kMapProtCpuExec) {
-          prot |= PROT_EXEC;
+          prot |= rx::mem::kProtExec;
         }
 
         if (pageFlags & amdgpu::kPageReadWriteLock) {
-          prot &= ~(PROT_READ | PROT_WRITE);
+          prot &= ~(rx::mem::kProtRead | rx::mem::kProtWrite);
         } else if (pageFlags & amdgpu::kPageWriteWatch) {
-          prot &= ~PROT_WRITE;
+          prot &= ~rx::mem::kProtWrite;
         }
 
-        if (::mprotect(reinterpret_cast<void *>(address),
-                       rx::mem::pageSize * count, prot)) {
+        if (!rx::mem::protect(reinterpret_cast<void *>(address),
+                              rx::mem::pageSize * count, prot)) {
           perror("protection failed");
           std::abort();
         }

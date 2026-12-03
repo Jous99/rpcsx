@@ -3,15 +3,14 @@
 #include "orbis/thread/Process.hpp"
 #include "orbis/thread/ProcessOps.hpp"
 #include "orbis/utils/Logs.hpp"
+#include "rpcsx/host/Thread.hpp"
+#include "rpcsx/host/Time.hpp"
 #include "rx/SharedAtomic.hpp"
 #include <bit>
 #include <chrono>
-#include <csignal>
 #include <cstdio>
 #include <mutex>
-#include <sys/mman.h>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 
 namespace orbis {
@@ -24,31 +23,31 @@ KernelContext::KernelContext() {
 }
 KernelContext::~KernelContext() {}
 
-long KernelContext::getTscFreq() {
-  auto cal_tsc = []() -> long {
-    const long timer_freq = 1'000'000'000;
+std::int64_t KernelContext::getTscFreq() {
+  // std::int64_t, not long: long is 32-bit on Windows and the TSC frequency
+  // (several GHz) does not fit.
+  auto cal_tsc = []() -> std::int64_t {
+    const std::int64_t timer_freq = 1'000'000'000;
 
     // Calibrate TSC
     constexpr int samples = 40;
-    long rdtsc_data[samples];
-    long timer_data[samples];
-    long error_data[samples];
+    std::int64_t rdtsc_data[samples];
+    std::int64_t timer_data[samples];
+    std::int64_t error_data[samples];
 
-    struct ::timespec ts0;
-    clock_gettime(CLOCK_MONOTONIC, &ts0);
-    long sec_base = ts0.tv_sec;
+    auto ts0 = rpcsx::host::readClock(rpcsx::host::Clock::Monotonic);
+    std::int64_t sec_base = ts0.sec;
 
     for (int i = 0; i < samples; i++) {
-      usleep(200);
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
       error_data[i] = (__builtin_ia32_lfence(), __builtin_ia32_rdtsc());
-      struct ::timespec ts;
-      clock_gettime(CLOCK_MONOTONIC, &ts);
+      auto ts = rpcsx::host::readClock(rpcsx::host::Clock::Monotonic);
       rdtsc_data[i] = (__builtin_ia32_lfence(), __builtin_ia32_rdtsc());
-      timer_data[i] = ts.tv_nsec + (ts.tv_sec - sec_base) * 1'000'000'000;
+      timer_data[i] = ts.nsec + (ts.sec - sec_base) * 1'000'000'000;
     }
 
     // Compute average TSC
-    long acc = 0;
+    std::int64_t acc = 0;
     for (int i = 0; i < samples - 1; i++) {
       acc += (rdtsc_data[i + 1] - rdtsc_data[i]) * timer_freq /
              (timer_data[i + 1] - timer_data[i]);
@@ -56,11 +55,11 @@ long KernelContext::getTscFreq() {
 
     // Rounding
     acc /= (samples - 1);
-    constexpr long grain = 1'000'000;
-    return grain * (acc / grain + long{(acc % grain) > (grain / 2)});
+    constexpr std::int64_t grain = 1'000'000;
+    return grain * (acc / grain + std::int64_t{(acc % grain) > (grain / 2)});
   };
 
-  long freq = m_tsc_freq.load();
+  std::int64_t freq = m_tsc_freq.load();
   if (freq)
     return freq;
   m_tsc_freq.compare_exchange_strong(freq, cal_tsc());
@@ -98,8 +97,8 @@ void Thread::sendSignal(int signo) {
   if (signo != -1) {
     interruptedMtx.store(1, std::memory_order::release);
 
-    if (pthread_sigqueue(getNativeHandle(), SIGUSR1, {.sival_int = signo})) {
-      perror("pthread_sigqueue");
+    if (!rpcsx::host::interruptThread(getNativeHandle(), signo)) {
+      perror("interruptThread");
     }
 
     while (interruptedMtx.wait(1, std::chrono::microseconds(1000)) !=
@@ -108,13 +107,13 @@ void Thread::sendSignal(int signo) {
         return;
       }
 
-      if (pthread_sigqueue(getNativeHandle(), SIGUSR1, {.sival_int = -2})) {
-        perror("pthread_sigqueue");
+      if (!rpcsx::host::interruptThread(getNativeHandle(), -2)) {
+        perror("interruptThread");
       }
     }
   } else {
-    if (pthread_sigqueue(getNativeHandle(), SIGUSR1, {.sival_int = signo})) {
-      perror("pthread_sigqueue");
+    if (!rpcsx::host::interruptThread(getNativeHandle(), signo)) {
+      perror("interruptThread");
     }
   }
 }

@@ -15,7 +15,6 @@
 #include <cstdio>
 #include <mutex>
 #include <set>
-#include <sys/mman.h>
 
 struct ComputeQueue {
   std::uint64_t ringBaseAddress{};

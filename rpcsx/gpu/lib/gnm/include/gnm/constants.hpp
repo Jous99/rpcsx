@@ -91,7 +91,7 @@ enum StencilFormat {
   kStencil8 = 1,
 };
 
-enum class TextureType : std::uint8_t {
+enum class TextureType : std::uint32_t {
   Dim1D = 8,
   Dim2D,
   Dim3D,
@@ -165,7 +165,7 @@ enum class RasterOp : std::uint8_t {
   Set = 0xff,
 };
 
-enum class CompareFunc : std::uint8_t {
+enum class CompareFunc : std::uint32_t {
   Never,
   Less,
   Equal,
@@ -176,31 +176,31 @@ enum class CompareFunc : std::uint8_t {
   Always,
 };
 
-enum class BorderColor : std::uint8_t {
+enum class BorderColor : std::uint32_t {
   OpaqueBlack,
   TransparentBlack,
   White,
   Custom,
 };
 
-enum class FilterMode : std::uint8_t {
+enum class FilterMode : std::uint32_t {
   Blend,
   Min,
   Max,
 };
-enum class Filter : std::uint8_t {
+enum class Filter : std::uint32_t {
   Point,
   Bilinear,
   AnisoPoint,
   AnisoLinear,
 };
-enum class MipFilter : std::uint8_t {
+enum class MipFilter : std::uint32_t {
   None = 0,
   Point = 1,
   Linear = 2,
 };
 
-enum class CbMode : std::uint8_t {
+enum class CbMode : std::uint32_t {
   Disable = 0,
   Normal = 1,
   EliminateFastClear = 2,
@@ -209,7 +209,7 @@ enum class CbMode : std::uint8_t {
   DccDecompress = 6,
 };
 
-enum class Swizzle : std::uint8_t {
+enum class Swizzle : std::uint32_t {
   Zero = 0,
   One = 1,
   R = 4,
@@ -218,7 +218,7 @@ enum class Swizzle : std::uint8_t {
   A = 7,
 };
 
-enum class BlendMultiplier : std::uint8_t {
+enum class BlendMultiplier : std::uint32_t {
   Zero = 0x00,
   One = 0x01,
   SrcColor = 0x02,
@@ -240,7 +240,7 @@ enum class BlendMultiplier : std::uint8_t {
   OneMinusConstantAlpha = 0x14,
 };
 
-enum class BlendFunc : std::uint8_t {
+enum class BlendFunc : std::uint32_t {
   Add = 0,
   Subtract = 1,
   Min = 2,
@@ -248,24 +248,24 @@ enum class BlendFunc : std::uint8_t {
   ReverseSubtract = 4,
 };
 
-enum class Face : std::uint8_t { CCW, CW };
+enum class Face : std::uint32_t { CCW, CW };
 
-enum class PolyMode : std::uint8_t { Disable, Dual };
+enum class PolyMode : std::uint32_t { Disable, Dual };
 
-enum class PolyModePtype : std::uint8_t {
+enum class PolyModePtype : std::uint32_t {
   Points,
   Lines,
   Triangles,
 };
 
-enum class RoundMode : std::uint8_t {
+enum class RoundMode : std::uint32_t {
   Truncate,
   Round,
   RoundToEven,
   RoundToOdd,
 };
 
-enum class QuantMode : std::uint8_t {
+enum class QuantMode : std::uint32_t {
   Fp16_8_4,
   Fp16_8_3,
   Fp16_8_2,
@@ -276,7 +276,7 @@ enum class QuantMode : std::uint8_t {
   Fp12_12,
 };
 
-enum class ClampMode : std::uint8_t {
+enum class ClampMode : std::uint32_t {
   Wrap,
   Mirror,
   ClampLastTexel,
@@ -287,7 +287,7 @@ enum class ClampMode : std::uint8_t {
   MirrorOnceBorder,
 };
 
-enum class AnisoRatio : std::uint8_t {
+enum class AnisoRatio : std::uint32_t {
   x1,
   x2,
   x4,

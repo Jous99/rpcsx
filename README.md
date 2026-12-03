@@ -1,10 +1,13 @@
 # RPCSX — PS4 System Software Fork
 
 An experimental fork of [RPCSX](https://github.com/RPCSX/rpcsx) focused on
-booting the **PlayStation 4 system software** — from `mini-syscore.elf` up to
-the system UI (ShellCore / ShellUI) — on Linux, with a native Windows port in
-progress, as a stepping stone towards emulating the PS5 system software, which
-shares most of the same kernel and userland architecture.
+booting the **PlayStation 4 system software**, from `mini-syscore.elf` up to
+the system UI (ShellCore / ShellUI), as a stepping stone towards emulating the
+PS5 system software, which shares most of the same kernel and userland
+architecture.
+
+The goal is a **cross-platform** emulator: it runs on Linux today, and a native
+Windows port (no WSL) is in progress.
 
 > [!WARNING]
 > This is research software under heavy development. It does not run games
@@ -15,16 +18,21 @@ shares most of the same kernel and userland architecture.
 ## Table of contents
 
 - [Overview](#overview)
-- [Project status](#project-status)
 - [Platforms](#platforms)
+- [Project status](#project-status)
 - [PS5 roadmap](#ps5-roadmap)
 - [Requirements](#requirements)
-- [Building](#building)
+- [Getting the source](#getting-the-source)
+- [Building on Linux](#building-on-linux)
+- [Building on Windows](#building-on-windows)
+  - [Windows launcher](#windows-launcher)
 - [Preparing the firmware](#preparing-the-firmware)
 - [Running](#running)
 - [Controls](#controls)
 - [Configuration](#configuration)
 - [Debugging tools](#debugging-tools)
+- [Architecture: the host layer](#architecture-the-host-layer)
+- [Windows port roadmap](#windows-port-roadmap)
 - [Changes in this fork](#changes-in-this-fork)
 - [Known issues](#known-issues)
 - [Legal](#legal)
@@ -48,7 +56,18 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
                         └─► system services (NPXS21000 … NPXS21020)
 ```
 
+## Platforms
+
+| Host | Status |
+|---|---|
+| Linux x86-64 | ✅ Supported. Boots the system software. |
+| Windows x86-64 (native) | 🚧 Port in progress: `rpcsx.exe` runs the first guest process (mini-syscore) up to the point where it spawns SysCore. See the [roadmap](#windows-port-roadmap). |
+| Windows through WSL2 | ⚠️ Runs the Linux build with software rendering only. |
+| macOS | ❌ Not planned for now. |
+
 ## Project status
+
+Status of the Linux build:
 
 | Area | Status |
 |---|---|
@@ -62,33 +81,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 | Video decode/encode daemons (SceVdecProxy / SceVencProxy) | ⚠️ In progress — their exit makes SysCore shut down |
 | Intermittent SIGBUS in ShellCore / ShellUI | ❌ Under investigation |
 | Games | ❌ Out of scope for now |
-| Windows host (native, no WSL) | 🚧 Port in progress on the `windows-port` branch |
 | PS5 system software | 🚧 In progress — waiting for a PS5 system software dump |
-
-## Platforms
-
-| Host | Status |
-|---|---|
-| Linux x86-64 | ✅ Supported; this is where the system software boots today |
-| Windows 10/11 x86-64 | 🚧 Native port in progress (branch `windows-port`) |
-| WSL2 | ⚠️ Runs the Linux build with software rendering only |
-
-The emulator stays a single code base for every host. Host-specific code
-(threads, signals and exceptions, memory mapping, files, sockets) lives behind
-a small host layer under `rpcsx/host/`, with one implementation per OS. The
-Windows port replaces the Linux-only mechanisms RPCSX relies on:
-
-| Linux mechanism | Windows replacement |
-|---|---|
-| Syscall User Dispatch (`SIGSYS`) to catch guest syscalls | Rewriting guest `syscall` instructions when modules load |
-| `wrfsbase` for the guest TLS | Rewriting guest `fs:` accesses |
-| Signals (`SIGSEGV`, `SIGUSR1`) | Vectored exception handlers, thread suspension |
-| `fork()` for guest processes | `CreateProcess` with a shared kernel heap |
-| `mmap` of shared memory files | Sections and placeholder views (`MapViewOfFile3`) |
-| ALSA / sox audio | WASAPI |
-
-Windows builds use Visual Studio 2026 with its Clang tools. The port is not
-usable yet; see the `windows-port` branch README for its milestones.
 
 ## PS5 roadmap
 
@@ -101,10 +94,7 @@ Until one is available, the PS4 system software remains the test target.
 
 ## Requirements
 
-- **Host:** Linux x86-64 (tested on Ubuntu 24.04 and 26.04). WSL2 works with
-  software rendering only. A native Windows port is in progress (see
-  [Platforms](#platforms)).
-- **Compiler:** GCC 14 or newer (GCC 15 tested), CMake ≥ 3.20, Ninja.
+- **CPU:** x86-64. Guest code runs natively, so ARM hosts are not supported.
 - **GPU:** Vulkan 1.3 driver exposing at least:
   - `VK_EXT_shader_object`
   - `VK_EXT_separate_stencil_usage`
@@ -120,24 +110,51 @@ Until one is available, the PS4 system software remains the test target.
 - **Firmware:** a PS4 system software dump from a console you own
   (see [Preparing the firmware](#preparing-the-firmware)).
 
-## Building
+Toolchains:
+
+| Host | Toolchain |
+|---|---|
+| Linux | GCC 14 or newer (GCC 15 tested), CMake ≥ 3.20, Ninja. Tested on Ubuntu 24.04 and 26.04. |
+| Windows | Visual Studio 2026 with the "Desktop development with C++" workload and the "C++ Clang tools for Windows" component, CMake ≥ 3.20, Ninja. The code relies on GCC/Clang extensions, so it is built with Clang, not with MSVC's `cl`. |
+
+## Getting the source
+
+The submodules use URLs relative to the upstream GitHub organization
+(`../../KhronosGroup/...`), so they only resolve when the superproject is
+cloned from GitHub. When cloning this fork from another host, point the
+submodules at GitHub before fetching them:
+
+```bash
+git clone <this-repository-url> rpcsx
+cd rpcsx
+git config submodule.3rdparty/llvm/llvm.update none   # large, not needed
+git submodule init
+for name in $(git config -f .gitmodules --get-regexp 'submodule\..*\.url' \
+              | awk '{print $1}' | sed 's/^submodule\.//; s/\.url$//'); do
+  rel=$(git config -f .gitmodules "submodule.$name.url")
+  case "$rel" in ../../*) git config "submodule.$name.url" "https://github.com/${rel#../../}";; esac
+done
+git submodule update --init --recursive --depth 1
+```
+
+On Windows, run these commands from Git Bash.
+
+## Building on Linux
 
 Install the dependencies (Debian/Ubuntu):
 
 ```bash
-sudo apt install -y cmake ninja-build build-essential pkgconf nasm \
+sudo apt install -y cmake ninja-build build-essential g++-14 pkgconf nasm \
   libunwind-dev libsox-dev libasound2-dev libasound2-plugins libudev-dev \
   libvulkan-dev vulkan-tools \
   libxcb1-dev libx11-dev libwayland-dev libxkbcommon-dev libxrandr-dev \
   libxinerama-dev libxcursor-dev libxi-dev libxext-dev
 ```
 
-Clone with submodules and build:
+Build:
 
 ```bash
-git clone --recursive <this-repository-url> rpcsx
-cd rpcsx
-cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_COMPILER=g++-14
 cmake --build build -j"$(nproc)"
 ```
 
@@ -145,10 +162,55 @@ The binaries are placed in `build/bin/` (`rpcsx`, `unself`,
 `gcn-shader-tool`). A prebuilt LLVM is downloaded during configuration; set
 `-DBUILD_LLVM=ON` to build it from the submodule instead.
 
-> [!TIP]
-> The LLVM submodule is large and not needed by default. To skip it:
-> `git config submodule.3rdparty/llvm/llvm.update none` before running
-> `git submodule update --init --recursive`.
+## Building on Windows
+
+> [!IMPORTANT]
+> The native Windows port runs the first guest process (mini-syscore) but
+> cannot create guest processes yet, so the boot stops when SysCore is
+> spawned. Mechanisms that are not ported stop with a "not implemented on
+> Windows yet" message. These steps are for working on the port; see the
+> [roadmap](#windows-port-roadmap) for what is missing.
+
+1. Install Visual Studio 2026 Community with the **Desktop development with
+   C++** workload and the **C++ Clang tools for Windows** component, plus CMake
+   and Ninja (both also ship with Visual Studio).
+2. Open **x64 Native Tools Command Prompt for VS 2026**, so that the Windows
+   SDK and the Clang toolchain are on `PATH`.
+3. Configure and build with Clang:
+
+```powershell
+cmake -B build-windows -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build-windows
+```
+
+`clang`/`clang++` (the GNU-style driver) is used on purpose instead of
+`clang-cl`, because the build passes GCC-style flags such as `-mfsgsbase`.
+
+FFmpeg is not built on Windows (its build needs a POSIX shell), so AJM audio
+decoding answers "not available" there for now.
+
+### Windows launcher
+
+`tools/launcher-windows` is a launcher for Windows with a console-style home
+screen: a tile for the system software, one per game, and the game's art as
+background. It runs `rpcsx.exe` with `--fw` and shows its output. It works with
+the keyboard (arrows, Enter, `S` for settings, Esc) and with an XInput
+controller (D-pad or stick, A, B, Y).
+
+![RPCSX launcher](tools/launcher-windows/screenshot.png)
+
+It needs the .NET 8 SDK (installed with Visual Studio's .NET desktop workload,
+or on its own):
+
+```powershell
+dotnet build tools/launcher-windows -c Release
+```
+
+Then run `tools/launcher-windows/bin/Release/net8.0-windows/rpcsx-launcher.exe`.
+It finds `rpcsx.exe` in `build-windows/bin` on its own. In its settings, choose
+the firmware folder and the folders that hold extracted games (each game folder
+has `eboot.bin` and `sce_sys/param.sfo`). Settings are kept in
+`%APPDATA%\rpcsx-launcher\settings.json`.
 
 ## Preparing the firmware
 
@@ -245,6 +307,66 @@ dumps the command stream around unknown packet types, logs the first use of
 every `/dev/gc` request, and logs draws skipped because they reference
 unmapped memory.
 
+## Architecture: the host layer
+
+Most of the emulator does not depend on the host OS: the Orbis kernel
+(`kernel/orbis`), the GPU emulation (`rpcsx/gpu`), the ELF loader and the
+devices. What does depend on it is concentrated in the **host layer**:
+
+```
+rpcsx/host/
+├── include/rpcsx/host/   # OS-neutral interface, picks the implementation
+│   ├── Context.hpp       # guest thread CPU context (registers)
+│   ├── File.hpp          # host files: open, read/write, stat, map
+│   ├── Memory.hpp        # anonymous memory at fixed addresses
+│   ├── Socket.hpp        # local (AF_UNIX) sockets
+│   ├── Thread.hpp        # host thread ids, names, process creation
+│   ├── linux/            # Linux implementation headers
+│   └── windows/          # Windows implementation headers
+├── linux/                # Linux sources (thread.cpp, signals.cpp)
+└── windows/              # Windows sources (thread.cpp, signals.cpp, …)
+```
+
+Code outside `rpcsx/host` must not use OS-specific APIs for the mechanisms the
+host layer covers; it calls the neutral interface instead, and each OS
+provides its own implementation (`linux/`, `windows/`). The low-level
+library `rx` follows the same rule with `#ifdef` per platform (for example
+`rx::mem`, `rx::shared_atomic32`).
+
+## Windows port roadmap
+
+The emulator relies on Linux mechanisms that have no direct Windows
+equivalent. Each one gets a neutral interface in the host layer and a Windows
+implementation:
+
+| Mechanism | Linux | Windows plan | Status |
+|---|---|---|---|
+| Guest thread CPU context | `ucontext_t` | `CONTEXT` | ✅ |
+| Host memory (`rx::mem`) | `mmap` / `mprotect` | `VirtualAlloc` / `VirtualProtect` | ✅ Private memory |
+| Wait/wake on an address (`rx::shared_atomic32`) | `futex` | `WaitOnAddress` | ⚠️ Same process only |
+| Catching guest syscalls | Syscall User Dispatch (`prctl` + `SIGSYS`) | `syscall` rewritten into `ud2` when a module is loaded; the exception handler moves the thread to the host stack, which runs the syscall and returns with `RtlRestoreContext` | ✅ |
+| Guest TLS (`fs` base) | `wrfsbase` | `mov reg, fs:[0]` rewritten into a read of a TEB TLS slot; other `fs:[disp]` reads jump to stubs placed after the module | ✅ |
+| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers; `SuspendThread` + `SetThreadContext` to suspend threads and deliver guest signals | ⚠️ Untested; a thread waiting inside the host is only interrupted once the wait ends |
+| Guest memory at fixed addresses | 1 TB `memfd` mapped with `MAP_FIXED` | Paging-file sections mapped over placeholders (`VirtualAlloc2`, `MapViewOfFile3`); the guest range is reserved from the entry point | ✅ One process; ❌ shared between processes |
+| Kernel heap shared between processes | `MAP_SHARED` heap inherited through `fork` | Named section mapped at the same address in every process | ❌ |
+| Guest processes | `fork()` | `CreateProcess` of `rpcsx.exe` plus state handoff | ❌ Returns `ENOSYS` |
+| Cross-process wait/wake | `futex` on shared memory | Shared-memory wait queues with named events | ❌ |
+| Host files (`/dev`, VFS) | POSIX `open` / `read` / `getdents` | Win32 file API | ✅ |
+| Local sockets | `AF_UNIX` | `AF_UNIX` in Winsock | ❌ Returns `ENOSYS` |
+| Unwinding through guest code | `__register_frame` | `RtlAddFunctionTable` | ❌ |
+| Audio | ALSA | WASAPI | ⚠️ Silent output device |
+| Window and input | GLFW (X11/Wayland) | GLFW (Win32) | ✅ GLFW is cross-platform |
+
+Milestones:
+
+1. ✅ **Builds on Windows:** every target compiles with Clang; mechanisms not
+   yet ported stop with a clear "not implemented on Windows" message.
+2. ✅ **Runs one process:** syscall and TLS rewriting, guest threads, faults
+   and memory. mini-syscore mounts the filesystems and enters normal mode,
+   then stops because it cannot spawn SysCore.
+3. **Boots the system software:** processes, shared kernel heap,
+   cross-process waits, files and audio.
+
 ## Changes in this fork
 
 Compared to upstream RPCSX:
@@ -275,6 +397,19 @@ Compared to upstream RPCSX:
 - Separate Vulkan scheduler for the cache-update thread and serialized queue
   submission/presentation.
 - Gamepad PS and Share buttons mapped.
+
+**Portability**
+- New host layer (`rpcsx/host`) isolating OS-specific code, starting with the
+  guest thread CPU context.
+- `rx` gained Windows implementations of `rx::mem` and fixes to the Windows
+  `rx::shared_atomic32`.
+- Files, sockets, thread names, process creation and fault handling go
+  through the host layer, with Windows implementations; `rpcsx.exe` builds
+  with Clang on Windows.
+- Guest code runs on Windows: syscalls and TLS reads are rewritten when a
+  module is loaded (`rx::thread::patchGuestCode`).
+- GPU register and descriptor bitfields keep the same layout under the
+  Microsoft ABI.
 
 **Build**
 - Builds with GCC 15.

@@ -42,36 +42,49 @@ struct VBuffer {
 
 static_assert(sizeof(VBuffer) == sizeof(std::uint64_t) * 2);
 
+// The Microsoft ABI only packs adjacent bit-fields whose declared types have
+// the same size. Every run of fields below uses one size so the layout matches
+// the hardware on every ABI. The first qword needs 64-bit fields, so its format
+// fields are plain integers there: read them through gnm::DataFormat(...) and
+// gnm::NumericFormat(...).
+#ifdef _MSC_VER
+using TBufferDataFormat = std::uint64_t;
+using TBufferNumericFormat = std::uint64_t;
+#else
+using TBufferDataFormat = DataFormat;
+using TBufferNumericFormat = NumericFormat;
+#endif
+
 struct TBuffer {
   uint64_t baseaddr256 : 38;
   uint64_t mtype_L2 : 2;
   uint64_t min_lod : 12;
-  DataFormat dfmt : 6;
-  NumericFormat nfmt : 4;
+  TBufferDataFormat dfmt : 6;
+  TBufferNumericFormat nfmt : 4;
   uint64_t mtype01 : 2;
 
-  uint64_t width : 14;
-  uint64_t height : 14;
-  uint64_t perfMod : 3;
-  uint64_t interlaced : 1;
+  uint32_t width : 14;
+  uint32_t height : 14;
+  uint32_t perfMod : 3;
+  uint32_t interlaced : 1;
   Swizzle dst_sel_x : 3;
   Swizzle dst_sel_y : 3;
   Swizzle dst_sel_z : 3;
   Swizzle dst_sel_w : 3;
-  uint64_t base_level : 4;
-  uint64_t last_level : 4;
-  uint64_t tiling_idx : 5;
-  uint64_t pow2pad : 1;
-  uint64_t mtype2 : 1;
-  uint64_t : 1; // reserved
+  uint32_t base_level : 4;
+  uint32_t last_level : 4;
+  uint32_t tiling_idx : 5;
+  uint32_t pow2pad : 1;
+  uint32_t mtype2 : 1;
+  uint32_t : 1; // reserved
   TextureType type : 4;
 
-  uint64_t depth : 13;
-  uint64_t pitch : 14;
-  uint64_t : 5; // reserved
-  uint64_t base_array : 13;
-  uint64_t last_array : 13;
-  uint64_t : 6; // reserved
+  uint32_t depth : 13;
+  uint32_t pitch : 14;
+  uint32_t : 5; // reserved
+  uint32_t base_array : 13;
+  uint32_t last_array : 13;
+  uint32_t : 6; // reserved
 
   uint64_t min_lod_warn : 12; // fixed point 4.8
   uint64_t counter_bank_id : 8;

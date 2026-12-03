@@ -1,7 +1,9 @@
 #include "SharedMutex.hpp"
 #include "asm.hpp"
+#ifndef _WIN32
 #include <syscall.h>
 #include <unistd.h>
+#endif
 
 namespace rx {
 void shared_mutex::impl_lock_shared(unsigned val) {

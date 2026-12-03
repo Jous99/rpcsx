@@ -21,6 +21,14 @@
 
 #endif
 
+static unsigned long currentProcessId() {
+#ifdef _WIN32
+  return ::GetCurrentProcessId();
+#else
+  return static_cast<unsigned long>(::getpid());
+#endif
+}
+
 bool rx::isDebuggerPresent() {
 #ifdef _WIN32
   return ::IsDebuggerPresent();
@@ -73,7 +81,7 @@ void rx::waitForDebugger() {
     return;
   }
 
-  rx::println(stderr, "waiting for debugger, pid {}", ::getpid());
+  rx::println(stderr, "waiting for debugger, pid {}", currentProcessId());
 
   while (!isDebuggerPresent()) {
     std::this_thread::sleep_for(std::chrono::seconds(1));

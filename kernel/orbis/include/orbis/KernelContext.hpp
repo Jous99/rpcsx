@@ -12,7 +12,6 @@
 
 #include <cstdint>
 #include <mutex>
-#include <pthread.h>
 #include <span>
 #include <utility>
 
@@ -35,7 +34,7 @@ public:
   KernelContext();
   ~KernelContext();
 
-  long getTscFreq();
+  std::int64_t getTscFreq();
 
   std::pair<EventFlag *, bool> createEventFlag(kstring name, std::int32_t flags,
                                                std::uint64_t initPattern) {
@@ -159,7 +158,7 @@ public:
   void deserialize(rx::Deserializer &) {}
 
 private:
-  std::atomic<long> m_tsc_freq{0};
+  std::atomic<std::int64_t> m_tsc_freq{0};
 
   rx::shared_mutex m_evf_mtx;
   kmap<kstring, rx::Ref<EventFlag>> m_event_flags;

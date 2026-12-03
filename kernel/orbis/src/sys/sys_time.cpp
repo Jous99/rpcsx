@@ -1,7 +1,7 @@
+#include "rpcsx/host/Time.hpp"
 #include "sys/sysproto.hpp"
 #include "time.hpp"
 #include "utils/Logs.hpp"
-#include <sys/time.h>
 
 enum class ClockId {
   Realtime = 0,
@@ -30,24 +30,23 @@ orbis::SysResult orbis::sys_clock_gettime(Thread *, clockid_t clock_id,
                                           ptr<timespec> tp) {
   timespec result{};
 
-  auto getHostClock = [](clockid_t clock_id) {
-    ::timespec hostClock;
-    ::clock_gettime(clock_id, &hostClock);
+  auto getHostClock = [](rpcsx::host::Clock clock) {
+    auto hostClock = rpcsx::host::readClock(clock);
 
     timespec result;
-    result.sec = hostClock.tv_sec;
-    result.nsec = hostClock.tv_nsec;
+    result.sec = hostClock.sec;
+    result.nsec = hostClock.nsec;
     return result;
   };
 
   switch (static_cast<ClockId>(clock_id)) {
   case ClockId::Realtime:
   case ClockId::RealtimePrecise:
-    result = getHostClock(CLOCK_REALTIME);
+    result = getHostClock(rpcsx::host::Clock::Realtime);
     break;
 
   case ClockId::RealtimeFast: {
-    result = getHostClock(CLOCK_REALTIME); // FIXME
+    result = getHostClock(rpcsx::host::Clock::Realtime); // FIXME
     break;
   }
   case ClockId::Virtual:
@@ -61,45 +60,45 @@ orbis::SysResult orbis::sys_clock_gettime(Thread *, clockid_t clock_id,
   case ClockId::MonotonicPrecise:
   case ClockId::Uptime:
   case ClockId::UptimePrecise: {
-    result = getHostClock(CLOCK_MONOTONIC);
+    result = getHostClock(rpcsx::host::Clock::Monotonic);
     break;
   }
 
   case ClockId::UptimeFast:
   case ClockId::MonotonicFast:
-    result = getHostClock(CLOCK_MONOTONIC); // FIXME
+    result = getHostClock(rpcsx::host::Clock::Monotonic); // FIXME
     break;
 
   case ClockId::Second: {
-    result = getHostClock(CLOCK_MONOTONIC); // FIXME
+    result = getHostClock(rpcsx::host::Clock::Monotonic); // FIXME
     result.nsec = 0;
     break;
   }
   case ClockId::ThreadCputimeId:
-    result = getHostClock(CLOCK_THREAD_CPUTIME_ID);
+    result = getHostClock(rpcsx::host::Clock::ThreadCpuTime);
     break;
   case ClockId::Proctime:
-    result = getHostClock(CLOCK_PROCESS_CPUTIME_ID);
+    result = getHostClock(rpcsx::host::Clock::ProcessCpuTime);
     break;
   case ClockId::Network:
     // TODO
     // ORBIS_LOG_ERROR("Unimplemented ClockId::Network");
-    result = getHostClock(CLOCK_PROCESS_CPUTIME_ID);
+    result = getHostClock(rpcsx::host::Clock::ProcessCpuTime);
     break;
   case ClockId::DebugNetwork:
     // TODO
     // ORBIS_LOG_ERROR("Unimplemented ClockId::DebugNetwork");
-    result = getHostClock(CLOCK_PROCESS_CPUTIME_ID);
+    result = getHostClock(rpcsx::host::Clock::ProcessCpuTime);
     break;
   case ClockId::AdNetwork:
     // TODO
     // ORBIS_LOG_ERROR("Unimplemented ClockId::AdNetwork");
-    result = getHostClock(CLOCK_PROCESS_CPUTIME_ID);
+    result = getHostClock(rpcsx::host::Clock::ProcessCpuTime);
     break;
   case ClockId::RawNetwork:
     // TODO
     // ORBIS_LOG_ERROR("Unimplemented ClockId::RawNetwork");
-    result = getHostClock(CLOCK_PROCESS_CPUTIME_ID);
+    result = getHostClock(rpcsx::host::Clock::ProcessCpuTime);
     break;
 
   default:
@@ -120,44 +119,35 @@ orbis::SysResult orbis::sys_nanosleep(Thread *thread,
                                       cptr<orbis::timespec> rqtp,
                                       ptr<orbis::timespec> rmtp) {
   ORBIS_LOG_TRACE(__FUNCTION__, rqtp, rmtp);
-  struct ::timespec rq;
-  struct ::timespec rm;
   orbis::timespec value;
   if (auto e = uread(value, rqtp); e != ErrorCode{})
     return e;
-  rq.tv_sec = value.sec;
-  rq.tv_nsec = value.nsec;
-  if (::nanosleep(&rq, &rm) == EINTR) {
-    if (rmtp) {
-      value.sec = rm.tv_sec;
-      value.nsec = rm.tv_nsec;
-      if (auto e = uwrite(rmtp, value); e != ErrorCode{})
-        return e;
-    }
-    return ErrorCode::INTR;
-  }
+
+  // An interrupted sleep returns early but is not reported as INTR: the
+  // host's suspend/resume signals interrupt it often and the guest does not
+  // expect EINTR there.
+  rpcsx::host::Time remaining;
+  rpcsx::host::sleepFor({.sec = static_cast<std::int64_t>(value.sec),
+                         .nsec = static_cast<std::int64_t>(value.nsec)},
+                        remaining);
   return {};
 }
 orbis::SysResult orbis::sys_gettimeofday(Thread *thread, ptr<orbis::timeval> tp,
                                          ptr<orbis::timezone> tzp) {
   ORBIS_LOG_TRACE(__FUNCTION__, tp, tzp);
-  struct ::timeval tv;
-  if (::gettimeofday(&tv, nullptr) != 0)
-    std::abort();
+  auto now = rpcsx::host::readClock(rpcsx::host::Clock::Realtime);
   if (tp) {
     orbis::timeval value;
-    value.tv_sec = tv.tv_sec;
-    value.tv_usec = tv.tv_usec;
+    value.tv_sec = now.sec;
+    value.tv_usec = now.nsec / 1000;
     if (auto e = uwrite(tp, value); e != ErrorCode{})
       return e;
   }
   if (tzp) {
-    struct ::tm tp;
-    if (localtime_r(&tv.tv_sec, &tp) != &tp)
-      std::abort();
     orbis::timezone value;
     value.tz_dsttime = 0; // TODO
-    value.tz_mineast = tp.tm_gmtoff / 60;
+    value.tz_mineast =
+        rpcsx::host::utcOffset(static_cast<std::time_t>(now.sec)) / 60;
     if (auto e = uwrite(tzp, value); e != ErrorCode{})
       return e;
   }

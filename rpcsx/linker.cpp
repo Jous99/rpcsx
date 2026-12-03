@@ -6,14 +6,15 @@
 #include "orbis/uio.hpp"
 #include "vfs.hpp"
 #include "vm.hpp"
+#include "thread.hpp"
 #include <bit>
 #include <crypto/sha1.h>
-#include <elf.h>
+#include "elf.hpp"
 #include <filesystem>
 #include <map>
 #include <orbis/thread/Process.hpp>
 #include <rx/align.hpp>
-#include <sys/mman.h>
+#include <rx/mem.hpp>
 #include <unordered_map>
 
 std::uint64_t monoPimpAddress;
@@ -516,14 +517,30 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
 
   auto imageSize = endAddress - baseAddress;
 
+  // Room after the image for the code that patchGuestCode() adds.
+  std::size_t patchSpaceSize = 0;
+  for (auto &phdr : phdrs) {
+    if (phdr.p_type == kElfProgramTypeLoad && (phdr.p_flags & PF_X)) {
+      patchSpaceSize += rx::thread::guestCodePatchSpace(
+          image.data() + phdr.p_offset, phdr.p_filesz);
+    }
+  }
+  patchSpaceSize = rx::alignUp(patchSpaceSize, vm::kPageSize);
+
   auto imageBase = reinterpret_cast<std::byte *>(
       vm::map(reinterpret_cast<void *>(baseAddress),
-              rx::alignUp(imageSize, vm::kPageSize), 0,
+              rx::alignUp(imageSize, vm::kPageSize) + patchSpaceSize, 0,
               vm::kMapFlagPrivate | vm::kMapFlagAnonymous |
                   (baseAddress ? vm::kMapFlagFixed : 0)));
 
-  if (imageBase == MAP_FAILED) {
+  if (imageBase == rx::mem::kMapFailed) {
     std::abort();
+  }
+
+  auto patchSpace = imageBase + rx::alignUp(imageSize, vm::kPageSize);
+  auto patchSpaceNext = patchSpace;
+  if (patchSpaceSize != 0) {
+    rx::mem::protect(patchSpace, patchSpaceSize, rx::mem::kProtWrite);
   }
 
   result->entryPoint = header.e_entry
@@ -950,9 +967,18 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
       auto segmentBegin =
           rx::alignDown(phdr.p_vaddr - baseAddress, phdr.p_align);
       auto segmentSize = segmentEnd - segmentBegin;
-      ::mprotect(imageBase + segmentBegin, segmentSize, PROT_WRITE);
+      rx::mem::protect(imageBase + segmentBegin, segmentSize,
+                       rx::mem::kProtWrite);
       std::memcpy(imageBase + phdr.p_vaddr - baseAddress,
                   image.data() + phdr.p_offset, phdr.p_filesz);
+
+      if (phdr.p_type == kElfProgramTypeLoad && (phdr.p_flags & PF_X)) {
+        auto code = imageBase + phdr.p_vaddr - baseAddress;
+        auto space = rx::thread::guestCodePatchSpace(code, phdr.p_filesz);
+        rx::thread::patchGuestCode(code, phdr.p_filesz, patchSpaceNext,
+                                   space);
+        patchSpaceNext += space;
+      }
 
       if (phdr.p_type == kElfProgramTypeSceRelRo ||
           phdr.p_type == kElfProgramTypeGnuRelRo) {
@@ -988,6 +1014,11 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
         segment.prot = phdr.p_flags;
       }
     }
+  }
+
+  if (patchSpaceSize != 0) {
+    vm::protect(patchSpace, patchSpaceSize,
+                vm::kMapProtCpuRead | vm::kMapProtCpuExec);
   }
 
   presetPs4CpuSignature(result.get());

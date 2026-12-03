@@ -5,7 +5,13 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#ifdef _WIN32
+#include <io.h>
+#define isatty _isatty
+#define fileno _fileno
+#else
 #include <unistd.h>
+#endif
 #include <vector>
 
 static void append_hex(std::string &out, std::unsigned_integral auto value) {
@@ -117,17 +123,18 @@ void log_class_string<short>::format(std::string &out, const void *arg) {
 }
 
 template <>
-void log_class_string<ushort>::format(std::string &out, const void *arg) {
+void log_class_string<unsigned short>::format(std::string &out,
+                                              const void *arg) {
   append_hex(out, get_object(arg));
 }
 
 template <>
 void log_class_string<int>::format(std::string &out, const void *arg) {
-  append_hex(out, static_cast<uint>(get_object(arg)));
+  append_hex(out, static_cast<unsigned int>(get_object(arg)));
 }
 
 template <>
-void log_class_string<uint>::format(std::string &out, const void *arg) {
+void log_class_string<unsigned int>::format(std::string &out, const void *arg) {
   append_hex(out, get_object(arg));
 }
 
@@ -137,7 +144,8 @@ void log_class_string<long>::format(std::string &out, const void *arg) {
 }
 
 template <>
-void log_class_string<ulong>::format(std::string &out, const void *arg) {
+void log_class_string<unsigned long>::format(std::string &out,
+                                             const void *arg) {
   append_hex(out, get_object(arg));
 }
 

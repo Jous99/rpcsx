@@ -34,6 +34,43 @@ struct SigAction;
 struct SocketAddress;
 struct AppMountInfo;
 
+// Guest (FreeBSD) structures used by the syscall signatures below. Declaring
+// them here keeps `struct X` from binding to a host structure of the same name
+// when a host header happens to be included first.
+struct acl;
+struct aiocb;
+struct auditinfo;
+struct auditinfo_addr;
+struct fhandle;
+struct itimerspec;
+struct itimerval;
+struct jail;
+struct kld_file_stat;
+struct mac;
+struct module_stat;
+struct mq_attr;
+struct msghdr;
+struct msqid_ds;
+struct nstat;
+struct ntptimeval;
+struct osigevent;
+struct pollfd;
+struct rlimit;
+struct rtprio;
+struct rusage;
+struct sched_param;
+struct sctp_sndrcvinfo;
+struct sembuf;
+struct sf_hdtr;
+struct shmid_ds;
+struct sigevent;
+struct siginfo;
+struct statfs;
+struct thr_param;
+struct timex;
+struct umtx;
+struct uuid;
+
 SysResult nosys(Thread *thread);
 
 SysResult sys_exit(Thread *thread, sint status);

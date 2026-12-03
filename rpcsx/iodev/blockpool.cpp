@@ -9,7 +9,7 @@
 #include "vm.hpp"
 #include <cstddef>
 #include <mutex>
-#include <sys/mman.h>
+#include "rx/mem.hpp"
 
 struct BlockPoolFile : public orbis::File {};
 
@@ -68,7 +68,7 @@ static orbis::ErrorCode blockpool_mmap(orbis::File *file, void **address,
   auto mapped = reinterpret_cast<std::byte *>(vm::map(
       *address, size, prot, flags, vm::kMapInternalReserveOnly, blockPool));
 
-  if (mapped == MAP_FAILED) {
+  if (mapped == rx::mem::kMapFailed) {
     return orbis::ErrorCode::NOMEM;
   }
 

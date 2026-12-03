@@ -7,7 +7,7 @@
 
 struct HDMIFile : orbis::File {};
 
-enum {
+enum : std::uint32_t {
   SCE_HDMI_IOCTL_IC_INIT = 0x20008d01,
   SCE_HDMI_IOCTL_GET_HDMI_CONFIG = 0xc0108d10,
   SCE_HDMI_IOCTL_GET_DP_STATE = 0xc0108d1a,

@@ -6,9 +6,8 @@
 #include "orbis/thread/Thread.hpp"
 #include "orbis/utils/Logs.hpp"
 #include "rx/watchdog.hpp"
-#include <fcntl.h>
+#include "rpcsx/host/File.hpp"
 #include <filesystem>
-#include <sys/mman.h>
 
 struct ShmDevice : orbis::IoDevice {
   orbis::ErrorCode open(rx::Ref<orbis::File> *file, const char *path,
@@ -23,15 +22,15 @@ orbis::ErrorCode ShmDevice::open(rx::Ref<orbis::File> *file, const char *path,
                                  orbis::Thread *thread) {
   ORBIS_LOG_WARNING("shm_open", path, flags, mode);
   auto hostPath = rx::getShmGuestPath(path);
-  auto realFlags = O_RDWR; // TODO
+  unsigned realFlags = rpcsx::host::kOpenReadWrite; // TODO
 
-  if (flags & 0x200) {
-    realFlags |= O_CREAT;
+  if (flags & orbis::kOpenFlagCreat) {
+    realFlags |= rpcsx::host::kOpenCreate;
   }
 
   std::filesystem::create_directories(hostPath.parent_path());
 
-  int fd = ::open(hostPath.c_str(), realFlags, S_IRUSR | S_IWUSR);
+  int fd = rpcsx::host::openFile(hostPath.string().c_str(), realFlags);
   if (fd < 0) {
     return convertErrno();
   }

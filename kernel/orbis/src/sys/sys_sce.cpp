@@ -7,6 +7,7 @@
 #include "module/ModuleInfoEx.hpp"
 #include "orbis/time.hpp"
 #include "osem.hpp"
+#include "rpcsx/host/Time.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
 #include "thread/ProcessOps.hpp"
@@ -14,10 +15,7 @@
 #include "ucontext.hpp"
 #include "uio.hpp"
 #include "utils/Logs.hpp"
-#include <fcntl.h>
 #include <ranges>
-#include <sys/mman.h>
-#include <sys/stat.h>
 #include <utility>
 
 struct orbis::AppMountInfo {
@@ -1602,7 +1600,8 @@ orbis::SysResult orbis::sys_utc_to_localtime(Thread *thread, int64_t time,
   return SysResult::notAnError(ErrorCode::RANGE);
 
   struct ::tm tp;
-  auto result = ::mktime(::localtime_r(&time, &tp));
+  rpcsx::host::toLocalTime(time, tp);
+  auto result = ::mktime(&tp);
   if (auto e = uwrite(localtime, result); e != ErrorCode{})
     return e;
   ORBIS_RET_ON_ERROR(uwrite(_sec, {}));
@@ -1619,7 +1618,8 @@ orbis::SysResult orbis::sys_localtime_to_utc(Thread *thread, int64_t time,
 
   struct ::tm tp;
   ::time_t timez = 0;
-  auto result = time - ::mktime(::localtime_r(&timez, &tp));
+  rpcsx::host::toLocalTime(timez, tp);
+  auto result = time - ::mktime(&tp);
   if (auto e = uwrite(ptime, result); e != ErrorCode{})
     return e;
   ORBIS_RET_ON_ERROR(uwrite(_sec, {}));

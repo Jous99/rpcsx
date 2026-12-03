@@ -5,7 +5,7 @@
 #include "v128.hpp"
 
 #if defined(ARCH_X64)
-#ifdef _MSC_VER
+#if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
 #else
 #include <x86intrin.h>

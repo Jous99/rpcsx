@@ -123,7 +123,15 @@ endfunction()
 function(target_base_address target address)
     set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE off)
 
-    if(CMAKE_CXX_COMPILER_LINKER_ID MATCHES "^(LLD|MOLD)$")
+    if(WIN32)
+        # The point of the base is to keep the host out of the low guest
+        # address space. On Windows a fixed base (no ASLR) does the opposite:
+        # the loader then places the process heap and thread stacks bottom-up
+        # from the lowest free address, where guest executables are linked.
+        # With high-entropy ASLR the image and those allocations go high, and
+        # the preferred base stays above 4 GB as high-entropy ASLR wants.
+        target_link_options(${target} PUBLIC "LINKER:/BASE:${address}" "LINKER:/DYNAMICBASE" "LINKER:/HIGHENTROPYVA")
+    elseif(CMAKE_CXX_COMPILER_LINKER_ID MATCHES "^(LLD|MOLD)$")
         target_link_options(${target} PUBLIC "LINKER:--image-base=${address}")
     else()
         target_link_options(${target} PUBLIC "LINKER:-Ttext-segment,${address}")
@@ -140,7 +148,14 @@ option(COMPILE_VULKAN_LOADER "Compile Vulkan Loader" OFF)
 option(WITHOUT_OPENGL "Disable OpenGL" OFF)
 option(WITHOUT_OPENGLEW "Disable OpenGLEW" OFF)
 option(WITHOUT_OPENAL "Disable OpenAL" OFF)
-option(COMPILE_FFMPEG "Compile FFmpeg" ON)
+if(WIN32)
+    # FFmpeg is configured with a POSIX shell script, so Windows builds leave it
+    # out for now (see rpcsx/iodev/ajm-unavailable.cpp).
+    set(COMPILE_FFMPEG_DEFAULT OFF)
+else()
+    set(COMPILE_FFMPEG_DEFAULT ON)
+endif()
+option(COMPILE_FFMPEG "Compile FFmpeg" ${COMPILE_FFMPEG_DEFAULT})
 
 # rpcs3 options
 option(USE_NATIVE_INSTRUCTIONS "USE_NATIVE_INSTRUCTIONS makes rpcs3 compile with -march=native, which is useful for local builds, but not good for packages." ON)
@@ -250,6 +265,22 @@ if(MSVC)
 endif()
 
 include(CheckFunctionExists)
+
+# Clang targeting the MSVC ABI does not link its compiler-rt builtins by
+# default, but code using _Float16 needs them (__extendhfsf2 and friends).
+if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+    execute_process(
+        COMMAND ${CMAKE_CXX_COMPILER} --rtlib=compiler-rt -print-libgcc-file-name
+        OUTPUT_VARIABLE CLANG_BUILTINS_LIBRARY
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(EXISTS "${CLANG_BUILTINS_LIBRARY}")
+        link_libraries("${CLANG_BUILTINS_LIBRARY}")
+    endif()
+
+    # Line tables in PDBs, so crash reports can name functions and lines.
+    add_compile_options(-gline-tables-only -gcodeview)
+    add_link_options(-g)
+endif()
 
 add_subdirectory(3rdparty EXCLUDE_FROM_ALL)
 add_subdirectory(rx EXCLUDE_FROM_ALL)

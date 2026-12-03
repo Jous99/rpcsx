@@ -9,23 +9,20 @@
 #include "orbis/utils/Logs.hpp"
 #include "vfs.hpp"
 #include "vm.hpp"
+#include "rpcsx/host/File.hpp"
+#include "rpcsx/host/Memory.hpp"
+#include "rpcsx/host/Socket.hpp"
+#include <algorithm>
+#include <cctype>
 #include <cerrno>
-#include <dirent.h>
-#include <fcntl.h>
+#include <cstring>
 #include <filesystem>
-#include <netinet/in.h>
 #include <optional>
 #include <rx/align.hpp>
 #include <rx/mem.hpp>
 #include <span>
 #include <string>
-#include <sys/mman.h>
-#include <sys/socket.h>
-#include <sys/stat.h>
-#include <sys/uio.h>
-#include <sys/un.h>
 #include <thread>
-#include <unistd.h>
 #include <vector>
 
 struct HostFile : orbis::File {
@@ -34,7 +31,7 @@ struct HostFile : orbis::File {
 
   ~HostFile() {
     if (hostFd > 0 && closeOnExit) {
-      ::close(hostFd);
+      rpcsx::host::closeFile(hostFd);
     }
   }
 };
@@ -49,7 +46,7 @@ struct SocketFile : orbis::File {
 
   ~SocketFile() {
     if (hostFd > 0) {
-      ::close(hostFd);
+      rpcsx::host::closeFile(hostFd);
     }
   }
 };
@@ -248,29 +245,23 @@ orbis::ErrorCode convertErrno() {
   return orbis::ErrorCode::IO;
 }
 
-static orbis::ErrorCode host_fd_read(int hostFd, orbis::Uio *uio) {
-  std::vector<iovec> vec;
+static std::vector<rpcsx::host::IoVec> toHostIoVec(orbis::Uio *uio) {
+  std::vector<rpcsx::host::IoVec> vec;
   for (auto entry : std::span(uio->iov, uio->iovcnt)) {
-    vec.push_back({.iov_base = entry.base, .iov_len = entry.len});
+    vec.push_back({.base = entry.base, .size = entry.len});
   }
+  return vec;
+}
 
-  auto cnt = ::preadv(hostFd, vec.data(), vec.size(), uio->offset);
+static orbis::ErrorCode host_fd_read(int hostFd, orbis::Uio *uio) {
+  auto vec = toHostIoVec(uio);
+
+  auto cnt = rpcsx::host::readFile(hostFd, vec, uio->offset);
   if (cnt < 0) {
-    cnt = 0;
-    for (auto io : vec) {
-      auto result = ::read(hostFd, io.iov_base, io.iov_len);
-      if (result < 0) {
-        if (cnt == 0) {
-          return convertErrno();
-        }
-        break;
-      }
-
-      cnt += result;
-
-      if (cnt != io.iov_len) {
-        break;
-      }
+    // Not seekable (pipe, terminal): read at the current position.
+    cnt = rpcsx::host::readFile(hostFd, vec, -1);
+    if (cnt < 0) {
+      return convertErrno();
     }
   }
 
@@ -280,31 +271,14 @@ static orbis::ErrorCode host_fd_read(int hostFd, orbis::Uio *uio) {
 }
 
 static orbis::ErrorCode host_fd_write(int hostFd, orbis::Uio *uio) {
-  std::vector<iovec> vec;
-  for (auto entry : std::span(uio->iov, uio->iovcnt)) {
-    vec.push_back({.iov_base = entry.base, .iov_len = entry.len});
-  }
+  auto vec = toHostIoVec(uio);
 
-  ssize_t cnt = ::pwritev(hostFd, vec.data(), vec.size(), uio->offset);
-
+  auto cnt = rpcsx::host::writeFile(hostFd, vec, uio->offset);
   if (cnt < 0) {
-    cnt = 0;
-
-    for (auto io : vec) {
-      auto result = ::write(hostFd, io.iov_base, io.iov_len);
-      if (result < 0) {
-        if (cnt == 0) {
-          return convertErrno();
-        }
-
-        break;
-      }
-
-      cnt += result;
-
-      if (cnt != io.iov_len) {
-        break;
-      }
+    // Not seekable (pipe, terminal): write at the current position.
+    cnt = rpcsx::host::writeFile(hostFd, vec, -1);
+    if (cnt < 0) {
+      return convertErrno();
     }
   }
 
@@ -348,38 +322,33 @@ static orbis::ErrorCode host_mmap(orbis::File *file, void **address,
 
   size = rx::alignUp(size, vm::kPageSize);
 
-  result =
-      ::mmap(result, size, prot & vm::kMapProtCpuAll,
-             ((flags & vm::kMapFlagPrivate) != 0 ? MAP_PRIVATE : MAP_SHARED) |
-                 MAP_FIXED,
-             hostFile->hostFd, offset);
-  if (result == (void *)-1) {
+  result = rpcsx::host::mapFile(result, size, prot & vm::kMapProtCpuAll,
+                                 (flags & vm::kMapFlagPrivate) == 0,
+                                 hostFile->hostFd, offset);
+  if (result == nullptr) {
     auto errc = convertErrno();
     std::printf("Failed to map file at %p-%p\n", *address,
                 (char *)*address + size);
     return errc;
   }
 
-  std::printf("file mapped at %p-%p:%lx\n", result, (char *)result + size,
-              offset);
+  std::printf("file mapped at %p-%p:%llx\n", result, (char *)result + size,
+              static_cast<unsigned long long>(offset));
 
-  struct stat stat;
-  fstat(hostFile->hostFd, &stat);
-  if (stat.st_size < offset + size) {
-    std::size_t rest = std::min(offset + size - stat.st_size, vm::kPageSize);
+  auto fileSize = rpcsx::host::fileSize(hostFile->hostFd);
+  if (fileSize >= 0 && static_cast<std::uint64_t>(fileSize) < offset + size) {
+    std::size_t rest = std::min(offset + size - fileSize, vm::kPageSize);
 
     if (rest > rx::mem::pageSize) {
       auto fillSize = rx::alignUp(rest, rx::mem::pageSize) - rx::mem::pageSize;
 
       std::printf("adding dummy mapping %p-%p, file ends at %p\n",
                   (char *)result + size - fillSize, (char *)result + size,
-                  (char *)result + (stat.st_size - offset));
+                  (char *)result + (fileSize - offset));
 
-      auto ptr = ::mmap((char *)result + size - fillSize, fillSize,
-                        prot & vm::kMapProtCpuAll,
-                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
-
-      if (ptr == (void *)-1) {
+      if (!rpcsx::host::mapAnonymousFixed((char *)result + size - fillSize,
+                                          fillSize,
+                                          prot & vm::kMapProtCpuAll)) {
         std::printf("failed to add dummy mapping %p-%p\n", result,
                     (char *)result + size);
       }
@@ -393,38 +362,36 @@ static orbis::ErrorCode host_mmap(orbis::File *file, void **address,
 static orbis::ErrorCode host_stat(orbis::File *file, orbis::Stat *sb,
                                   orbis::Thread *thread) {
   auto hostFile = static_cast<HostFile *>(file);
-  struct stat hostStat;
-  ::fstat(hostFile->hostFd, &hostStat);
-  sb->dev = hostStat.st_dev; // TODO
-  sb->ino = hostStat.st_ino;
-  sb->mode = hostStat.st_mode;
-  sb->nlink = hostStat.st_nlink;
-  sb->uid = hostStat.st_uid;
-  sb->gid = hostStat.st_gid;
-  sb->rdev = hostStat.st_rdev;
-  sb->atim = {
-      .sec = static_cast<uint64_t>(hostStat.st_atim.tv_sec),
-      .nsec = static_cast<uint64_t>(hostStat.st_atim.tv_nsec),
+  rpcsx::host::FileStat hostStat;
+  if (!rpcsx::host::statFile(hostFile->hostFd, hostStat)) {
+    return convertErrno();
+  }
+
+  auto toTimespec = [](rpcsx::host::FileTime time) {
+    return orbis::timespec{
+        .sec = static_cast<uint64_t>(time.sec),
+        .nsec = static_cast<uint64_t>(time.nsec),
+    };
   };
-  sb->mtim = {
-      .sec = static_cast<uint64_t>(hostStat.st_mtim.tv_sec),
-      .nsec = static_cast<uint64_t>(hostStat.st_mtim.tv_nsec),
-  };
-  sb->ctim = {
-      .sec = static_cast<uint64_t>(hostStat.st_mtim.tv_sec),
-      .nsec = static_cast<uint64_t>(hostStat.st_mtim.tv_nsec),
-  };
-  sb->size = hostStat.st_size;
-  sb->blocks = hostStat.st_blocks;
-  sb->blksize = hostStat.st_blksize;
+
+  sb->dev = hostStat.dev; // TODO
+  sb->ino = hostStat.ino;
+  sb->mode = hostStat.mode;
+  sb->nlink = hostStat.nlink;
+  sb->uid = hostStat.uid;
+  sb->gid = hostStat.gid;
+  sb->rdev = hostStat.rdev;
+  sb->atim = toTimespec(hostStat.accessTime);
+  sb->mtim = toTimespec(hostStat.modifyTime);
+  sb->ctim = toTimespec(hostStat.modifyTime);
+  sb->size = hostStat.size;
+  sb->blocks = hostStat.blocks;
+  sb->blksize = hostStat.blockSize;
   // TODO
   sb->flags = 0;
   sb->gen = 0;
   sb->lspare = 0;
-  sb->birthtim = {
-      .sec = static_cast<uint64_t>(hostStat.st_mtim.tv_sec),
-      .nsec = static_cast<uint64_t>(hostStat.st_mtim.tv_nsec),
-  };
+  sb->birthtim = toTimespec(hostStat.modifyTime);
 
   return {};
 }
@@ -440,7 +407,7 @@ static orbis::ErrorCode host_truncate(orbis::File *file, std::uint64_t len,
     len = rx::alignUp(len, vm::kPageSize);
   }
 
-  if (::ftruncate(hostFile->hostFd, len)) {
+  if (!rpcsx::host::truncateFile(hostFile->hostFd, len)) {
     return convertErrno();
   }
 
@@ -504,16 +471,10 @@ static orbis::ErrorCode socket_bind(orbis::File *file,
       auto socketPath = std::filesystem::path(hostDev->hostPath);
       socketPath /= path;
 
-      if (socketPath.native().size() >= sizeof(sockaddr_un::sun_path)) {
-        return orbis::ErrorCode::NAMETOOLONG;
-      }
+      ORBIS_LOG_ERROR(__FUNCTION__, vfsPath, socketPath.string());
 
-      ORBIS_LOG_ERROR(__FUNCTION__, vfsPath, socketPath.native());
-
-      sockaddr_un un{.sun_family = AF_UNIX};
-      std::strncpy(un.sun_path, socketPath.c_str(), sizeof(un.sun_path));
-      if (::bind(socket->hostFd, reinterpret_cast<::sockaddr *>(&un),
-                 sizeof(un)) < 0) {
+      if (!rpcsx::host::bindUnixSocket(socket->hostFd,
+                                       socketPath.string().c_str())) {
         return convertErrno();
       }
 
@@ -532,7 +493,7 @@ static orbis::ErrorCode socket_listen(orbis::File *file, int backlog,
     return {};
   }
 
-  if (::listen(socket->hostFd, backlog) < 0) {
+  if (!rpcsx::host::listenSocket(socket->hostFd, backlog)) {
     return convertErrno();
   }
 
@@ -556,10 +517,7 @@ static orbis::ErrorCode socket_accept(orbis::File *file,
   ORBIS_LOG_ERROR(__FUNCTION__, socket->name);
 
   if (socket->dom == 1 && socket->type == 1 && socket->prot == 0) {
-    sockaddr_un un{.sun_family = AF_UNIX};
-    socklen_t len = sizeof(un);
-    int result =
-        ::accept(socket->hostFd, reinterpret_cast<sockaddr *>(&un), &len);
+    int result = rpcsx::host::acceptSocket(socket->hostFd);
 
     if (result < 0) {
       return convertErrno();
@@ -596,16 +554,10 @@ static orbis::ErrorCode socket_connect(orbis::File *file,
     if (auto hostDev = device.cast<HostFsDevice>()) {
       auto socketPath = std::filesystem::path(hostDev->hostPath);
       socketPath /= path;
-      ORBIS_LOG_ERROR(__FUNCTION__, vfsPath, socketPath.native());
+      ORBIS_LOG_ERROR(__FUNCTION__, vfsPath, socketPath.string());
 
-      if (socketPath.native().size() >= sizeof(sockaddr_un::sun_path)) {
-        return orbis::ErrorCode::NAMETOOLONG;
-      }
-
-      sockaddr_un un{.sun_family = AF_UNIX};
-      std::strncpy(un.sun_path, socketPath.c_str(), sizeof(un.sun_path));
-      if (::connect(socket->hostFd, reinterpret_cast<::sockaddr *>(&un),
-                    sizeof(un)) < 0) {
+      if (!rpcsx::host::connectUnixSocket(socket->hostFd,
+                                          socketPath.string().c_str())) {
         return convertErrno();
       }
 
@@ -655,7 +607,7 @@ orbis::ErrorCode socket_recvfrom(orbis::File *file, void *buf,
   }
 
   if (socket->dom == 1 && socket->type == 1 && socket->prot == 0) {
-    auto count = ::recvfrom(socket->hostFd, buf, len, flags, nullptr, nullptr);
+    auto count = rpcsx::host::receiveSocket(socket->hostFd, buf, len, flags);
     if (count < 0) {
       return convertErrno();
     }
@@ -722,8 +674,10 @@ orbis::ErrorCode createSocket(rx::Ref<orbis::File> *file, orbis::kstring name,
   // return {};
   int fd = -1;
 
-  if (dom == 1 && type == 1 && prot == 0) {
-    fd = ::socket(dom, type, prot);
+  // AF_UNIX stream sockets are backed by host sockets where the host has them;
+  // other sockets are unconnected placeholders.
+  if (dom == 1 && type == 1 && prot == 0 && rpcsx::host::kHasUnixSockets) {
+    fd = rpcsx::host::createUnixSocket();
 
     if (fd < 0) {
       return convertErrno();
@@ -736,9 +690,15 @@ orbis::ErrorCode createSocket(rx::Ref<orbis::File> *file, orbis::kstring name,
 
 static std::optional<std::string>
 findFileInDir(const std::filesystem::path &dir, const char *name) {
+  auto equalsIgnoreCase = [](std::string_view lhs, std::string_view rhs) {
+    return std::ranges::equal(lhs, rhs, [](unsigned char a, unsigned char b) {
+      return std::tolower(a) == std::tolower(b);
+    });
+  };
+
   for (auto entry : std::filesystem::directory_iterator(dir)) {
-    auto entryName = entry.path().filename();
-    if (strcasecmp(entryName.c_str(), name) == 0) {
+    auto entryName = entry.path().filename().string();
+    if (equalsIgnoreCase(entryName, name)) {
       return entryName;
     }
   }
@@ -758,7 +718,7 @@ toRealPath(const std::filesystem::path &inp) {
       continue;
     }
 
-    auto icaseElem = findFileInDir(result, elem.c_str());
+    auto icaseElem = findFileInDir(result, elem.string().c_str());
     if (!icaseElem) {
       return {};
     }
@@ -774,54 +734,37 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
                                     std::uint32_t mode, orbis::Thread *thread) {
   auto realPath = hostPath + "/" + path;
 
-  int realFlags = flags & O_ACCMODE;
-  flags &= ~O_ACCMODE;
+  // The guest access mode values (read-only, write-only, read-write) match
+  // the host ones.
+  constexpr std::uint32_t kAccessMode =
+      orbis::kOpenFlagWriteOnly | orbis::kOpenFlagReadWrite;
+  unsigned realFlags = flags & kAccessMode;
+  flags &= ~kAccessMode;
 
-  if ((flags & orbis::kOpenFlagAppend) != 0) {
-    realFlags |= O_APPEND;
-    flags &= ~orbis::kOpenFlagAppend;
-  }
+  static constexpr std::pair<std::uint32_t, unsigned> kFlagMap[] = {
+      {orbis::kOpenFlagAppend, rpcsx::host::kOpenAppend},
+      {orbis::kOpenFlagNonBlock, rpcsx::host::kOpenNonBlock},
+      {orbis::kOpenFlagFsync, rpcsx::host::kOpenSync},
+      {orbis::kOpenFlagAsync, rpcsx::host::kOpenAsync},
+      {orbis::kOpenFlagTrunc, rpcsx::host::kOpenTruncate},
+      {orbis::kOpenFlagCreat, rpcsx::host::kOpenCreate},
+      {orbis::kOpenFlagExcl, rpcsx::host::kOpenExclusive},
+      {orbis::kOpenFlagDirectory, rpcsx::host::kOpenDirectory},
+  };
 
-  if ((flags & orbis::kOpenFlagNonBlock) != 0) {
-    realFlags |= O_NONBLOCK;
-    flags &= ~orbis::kOpenFlagNonBlock;
-  }
-
-  if ((flags & orbis::kOpenFlagFsync) != 0) {
-    realFlags |= O_FSYNC;
-    flags &= ~orbis::kOpenFlagFsync;
-  }
-
-  if ((flags & orbis::kOpenFlagAsync) != 0) {
-    realFlags |= O_ASYNC;
-    flags &= ~orbis::kOpenFlagAsync;
-  }
-
-  if ((flags & orbis::kOpenFlagTrunc) != 0) {
-    realFlags |= O_TRUNC;
-    flags &= ~orbis::kOpenFlagTrunc;
-  }
-
-  if ((flags & orbis::kOpenFlagCreat) != 0) {
-    realFlags |= O_CREAT;
-    flags &= ~orbis::kOpenFlagCreat;
-  }
-
-  if ((flags & orbis::kOpenFlagExcl) != 0) {
-    realFlags |= O_EXCL;
-    flags &= ~orbis::kOpenFlagExcl;
-  }
-
-  if ((flags & orbis::kOpenFlagDirectory) != 0) {
-    realFlags |= O_DIRECTORY;
-    flags &= ~orbis::kOpenFlagDirectory;
+  for (auto [guestFlag, hostFlag] : kFlagMap) {
+    if ((flags & guestFlag) != 0) {
+      realFlags |= hostFlag;
+      flags &= ~guestFlag;
+    }
   }
 
   if (flags != 0) {
     ORBIS_LOG_ERROR("host_open: ***ERROR*** Unhandled open flags", flags);
   }
 
-  int hostFd = ::open(realPath.c_str(), realFlags, 0777);
+  auto openPath = std::filesystem::path(realPath);
+  int hostFd = rpcsx::host::openFile(realPath.c_str(), realFlags, 0777);
 
   orbis::ErrorCode error{};
   if (hostFd < 0) {
@@ -829,12 +772,14 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
 
     if (auto icaseRealPath = toRealPath(realPath)) {
       ORBIS_LOG_WARNING(__FUNCTION__, path, realPath.c_str(),
-                        icaseRealPath->c_str());
-      hostFd = ::open(icaseRealPath->c_str(), realFlags, 0777);
+                        icaseRealPath->string());
+      openPath = *icaseRealPath;
+      hostFd = rpcsx::host::openFile(icaseRealPath->string().c_str(),
+                                     realFlags, 0777);
 
       if (hostFd < 0) {
         ORBIS_LOG_ERROR("host_open failed", path, realPath.c_str(),
-                        icaseRealPath->c_str(), error);
+                        icaseRealPath->string(), error);
         return convertErrno();
       }
     }
@@ -844,46 +789,32 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
     return error;
   }
 
-  // Assume the file is a directory and try to read direntries
   orbis::kvector<orbis::Dirent> dirEntries;
-  char hostEntryBuffer[sizeof(dirent64) * 4];
-  while (true) {
-    auto r = getdents64(hostFd, hostEntryBuffer, sizeof(hostEntryBuffer));
-    if (r <= 0)
-      break;
+  std::error_code ec;
+  for (auto &hostEntry : std::filesystem::directory_iterator(openPath, ec)) {
+    auto entryName = hostEntry.path().filename().string();
 
-    std::size_t offset = 0;
-
-    while (offset < r) {
-      ::dirent64 *entryPtr =
-          reinterpret_cast<dirent64 *>(hostEntryBuffer + offset);
-      offset += entryPtr->d_reclen;
-
-      if (entryPtr->d_name == std::string_view("..") ||
-          entryPtr->d_name == std::string_view(".") ||
-          entryPtr->d_name == std::string_view(".rpcsx")) {
-        continue;
-      }
-
-      // auto entryPath = (std::filesystem::path(virtualPath) / path /
-      // entryPtr->d_name).lexically_normal().string();
-      std::string entryPath = entryPtr->d_name;
-
-      auto &entry = dirEntries.emplace_back();
-      entry.fileno = dirEntries.size(); // TODO
-      entry.reclen = sizeof(entry);
-      entry.namlen = entryPath.length();
-      std::strncpy(entry.name, entryPath.c_str(), sizeof(entry.name));
-      if (entryPtr->d_type == DT_REG)
-        entry.type = orbis::kDtReg;
-      else if (entryPtr->d_type == DT_DIR || entryPtr->d_type == DT_LNK)
-        entry.type = orbis::kDtDir; // Assume symlinks to be dirs
-      else {
-        ORBIS_LOG_ERROR("host_open: unknown directory entry d_type",
-                        realPath.c_str(), entryPtr->d_name, entryPtr->d_type);
-        dirEntries.pop_back();
-      }
+    if (entryName == ".rpcsx") {
+      continue;
     }
+
+    std::uint8_t type;
+    if (hostEntry.is_symlink(ec) || hostEntry.is_directory(ec)) {
+      type = orbis::kDtDir; // Assume symlinks to be dirs
+    } else if (hostEntry.is_regular_file(ec)) {
+      type = orbis::kDtReg;
+    } else {
+      ORBIS_LOG_ERROR("host_open: unknown directory entry type",
+                      realPath.c_str(), entryName);
+      continue;
+    }
+
+    auto &entry = dirEntries.emplace_back();
+    entry.fileno = dirEntries.size(); // TODO
+    entry.reclen = sizeof(entry);
+    entry.namlen = entryName.length();
+    entry.type = type;
+    std::strncpy(entry.name, entryName.c_str(), sizeof(entry.name));
   }
 
   auto newFile = orbis::knew<HostFile>();

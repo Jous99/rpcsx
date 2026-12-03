@@ -1,9 +1,9 @@
 #include "KernelAllocator.hpp"
 #include "KernelObject.hpp"
+#include "rpcsx/host/Memory.hpp"
 #include "rx/Serializer.hpp"
 #include "rx/SharedMutex.hpp"
 #include "rx/print.hpp"
-#include <sys/mman.h>
 
 static const std::uint64_t g_allocProtWord = 0xDEADBEAFBADCAFE1;
 static constexpr std::uintptr_t kHeapBaseAddress = 0x00000600'0000'0000;
@@ -14,13 +14,23 @@ namespace orbis {
 struct KernelMemoryResource {
   mutable rx::shared_mutex m_heap_mtx;
   rx::shared_mutex m_heap_map_mtx;
-  void *m_heap_next = nullptr;
+  void *m_heap_next;
+
+  // Some standard libraries (MSVC's) allocate in the constructor of
+  // std::multimap, so kalloc runs while the maps below are still being built.
+  // Until they are, it only takes memory from the end of the heap.
+  bool m_free_lists_ready = false;
 
   kmultimap<std::size_t, void *> m_free_heap;
   kmultimap<std::size_t, void *> m_used_node;
 
+  explicit KernelMemoryResource(void *heapNext) : m_heap_next(heapNext) {
+    m_free_lists_ready = true;
+  }
+
   ~KernelMemoryResource() {
-    ::munmap(std::bit_cast<void *>(kHeapBaseAddress), kHeapSize);
+    rpcsx::host::unmapShared(std::bit_cast<void *>(kHeapBaseAddress),
+                             kHeapSize);
   }
 
   void *kalloc(std::size_t size,
@@ -46,26 +56,18 @@ using GlobalStorage =
                                       kernel::detail::GlobalScope>;
 
 void initializeAllocator() {
-  auto ptr = (std::byte *)::mmap(std::bit_cast<void *>(kHeapBaseAddress),
-                                 kHeapSize, PROT_READ | PROT_WRITE,
-                                 MAP_SHARED | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+  auto ptr = std::bit_cast<std::byte *>(kHeapBaseAddress);
 
-  if (ptr == MAP_FAILED) {
-    perror("mmap failed");
-    FILE *maps = std::fopen("/proc/self/maps", "r");
-    char *line = nullptr;
-    std::size_t size = 0;
-    while (getline(&line, &size, maps) > 0) {
-      std::puts(line);
-    }
-
-    std::free(line);
-    std::fclose(maps);
+  if (!rpcsx::host::mapSharedFixed(ptr, kHeapSize)) {
+    perror("failed to map the kernel heap");
+    rpcsx::host::printMemoryMap();
     std::abort();
   }
 
-  sMemoryResource = new (ptr) KernelMemoryResource();
-  sMemoryResource->m_heap_next = ptr + sizeof(KernelMemoryResource);
+  // kalloc may already be called while the resource is being constructed
+  // (see m_free_lists_ready), so publish it first.
+  sMemoryResource = reinterpret_cast<KernelMemoryResource *>(ptr);
+  new (ptr) KernelMemoryResource(ptr + sizeof(KernelMemoryResource));
 
   rx::print(stderr, "global: size {}, alignment {}\n", GlobalStorage::GetSize(),
             GlobalStorage::GetAlignment());
@@ -87,7 +89,7 @@ void *KernelMemoryResource::kalloc(std::size_t size, std::size_t align) {
   if (!size)
     std::abort();
 
-  if (m_heap_map_mtx.try_lock()) {
+  if (m_free_lists_ready && m_heap_map_mtx.try_lock()) {
     std::lock_guard lock(m_heap_map_mtx, std::adopt_lock);
 
     // Try to reuse previously freed block
@@ -157,9 +159,7 @@ void *KernelMemoryResource::kalloc(std::size_t size, std::size_t align) {
     // std::fprintf(stderr, "kalloc: protect %lx-%lx, size = %lx, align=%lx\n",
     //              heap, heap + size, size, align);
 
-    auto result = ::mmap(reinterpret_cast<void *>(heap), size, PROT_NONE,
-                         MAP_FIXED | MAP_ANONYMOUS | MAP_SHARED, -1, 0);
-    if (result == MAP_FAILED) {
+    if (!rpcsx::host::protectNone(reinterpret_cast<void *>(heap), size)) {
       std::fprintf(stderr, "failed to protect memory");
       std::abort();
     }
