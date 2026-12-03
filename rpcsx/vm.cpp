@@ -14,6 +14,7 @@
 #include <bit>
 #include <cassert>
 #include <cstdint>
+#include <cerrno>
 #include <cstring>
 #include "rpcsx/host/File.hpp"
 #include <mutex>
@@ -671,6 +672,37 @@ static void reserve(std::uint64_t startAddress, std::uint64_t endAddress) {
                                              false);
 }
 
+// Marks [startAddress, endAddress) as used, across blocks.
+static void reserveRange(std::uint64_t startAddress, std::uint64_t endAddress) {
+  startAddress = std::max(rx::alignDown(startAddress, vm::kPageSize),
+                          kMinAddress);
+  endAddress = std::min(rx::alignUp(endAddress, vm::kPageSize), kMaxAddress);
+
+  while (startAddress < endAddress) {
+    auto chunkEnd = std::min(endAddress, (startAddress | kBlockMask) + 1);
+    // reserve() takes an end inside the same block.
+    reserve(startAddress, chunkEnd - 1);
+    startAddress = chunkEnd;
+  }
+}
+
+// Reserves the host address space behind guest memory.
+static void reserveGuestAddressSpace() {
+#ifdef _WIN32
+  // Windows already has system pages, heaps and thread stacks in the guest
+  // range before main() runs; the guest must never get those addresses.
+  auto used = rx::mem::reserveAvailable(
+      reinterpret_cast<void *>(kMinAddress), kMaxAddress - kMinAddress);
+  for (auto [begin, end] : used) {
+    std::println(stderr, "Memory: {:#x}-{:#x} is used by the host", begin, end);
+    reserveRange(begin, end);
+  }
+#else
+  rx::mem::reserve(reinterpret_cast<void *>(kMinAddress),
+                   kMaxAddress - kMinAddress);
+#endif
+}
+
 void vm::fork(std::uint64_t pid) {
   auto shmPath = rx::format("{}/memory-{}", rx::getShmPath(), pid);
   gMemoryShm =
@@ -735,33 +767,23 @@ void vm::reset() {
   }
 
   reserve(0, kMinAddress);
-  rx::mem::reserve(reinterpret_cast<void *>(kMinAddress),
-                   kMaxAddress - kMinAddress);
+  reserveGuestAddressSpace();
 }
 
 void vm::initialize(std::uint64_t pid) {
   std::println("Memory: initialization");
   auto shmPath = rx::format("{}/memory-{}", rx::getShmPath(), pid);
 
-  gMemoryShm =
-      rpcsx::host::openFile(shmPath.c_str(), rpcsx::host::kOpenReadWrite |
-                                                 rpcsx::host::kOpenCreate |
-                                                 rpcsx::host::kOpenTruncate);
+  gMemoryShm = rpcsx::host::createSharedMemory(shmPath.c_str(), kMemorySize);
 
   if (gMemoryShm == -1) {
-    std::println(stderr, "Memory: failed to open {}", shmPath);
-    std::abort();
-  }
-
-  if (!rpcsx::host::truncateFile(gMemoryShm, kMemorySize)) {
     std::println(stderr, "Memory: failed to allocate {}", shmPath);
     std::abort();
   }
 
   reserve(0, kMinAddress); // unmapped area
 
-  rx::mem::reserve(reinterpret_cast<void *>(kMinAddress),
-                   kMaxAddress - kMinAddress);
+  reserveGuestAddressSpace();
 }
 
 void vm::deinitialize() {
@@ -994,6 +1016,8 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
                                      prot & kMapProtCpuAll, true, gMemoryShm,
                                      address - kMinAddress);
   if (result == nullptr) {
+    std::println(stderr, "Memory: failed to map {:#x}-{:#x}: {}", address,
+                 address + len, std::strerror(errno));
     return rx::mem::kMapFailed;
   }
 

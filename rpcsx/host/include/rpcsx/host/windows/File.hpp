@@ -7,12 +7,16 @@
 // full sharing so they can be renamed or deleted while open, as on POSIX.
 
 #include "rpcsx/host/windows/Windows.hpp"
+#include "rx/mem.hpp"
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <fcntl.h>
 #include <io.h>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <winioctl.h>
 
 namespace rpcsx::host {
@@ -74,7 +78,55 @@ inline std::wstring widen(const char *utf8) {
   return result;
 }
 
+// The C runtime terminates the process when it is given a bad descriptor;
+// POSIX callers expect EBADF instead.
+inline const bool kInvalidParameterHandlerInstalled = [] {
+  _set_invalid_parameter_handler(
+      [](const wchar_t *, const wchar_t *, const wchar_t *, unsigned,
+         uintptr_t) {});
+  return true;
+}();
+
+// Objects made by createSharedMemory() get descriptors from a range the C
+// runtime never hands out.
+inline constexpr int kSharedMemoryFdBase = 0x40000000;
+
+struct SharedMemory {
+  HANDLE section = nullptr;
+  std::uint64_t size = 0;
+};
+
+inline std::mutex sharedMemoryMutex;
+inline std::unordered_map<int, SharedMemory> sharedMemories;
+inline int nextSharedMemoryFd = kSharedMemoryFdBase;
+
+inline bool findSharedMemory(int hostFd, SharedMemory &result) {
+  if (hostFd < kSharedMemoryFdBase) {
+    return false;
+  }
+
+  std::lock_guard lock(sharedMemoryMutex);
+  auto it = sharedMemories.find(hostFd);
+  if (it == sharedMemories.end()) {
+    return false;
+  }
+  result = it->second;
+  return true;
+}
+
+// Pages are committed when they are first mapped, so a huge object only
+// costs the memory that is used.
+inline HANDLE createSection(std::uint64_t size) {
+  return CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+                            PAGE_EXECUTE_READWRITE | SEC_RESERVE,
+                            static_cast<DWORD>(size >> 32),
+                            static_cast<DWORD>(size), nullptr);
+}
+
 inline HANDLE osHandle(int hostFd) {
+  if (hostFd < 0 || hostFd >= kSharedMemoryFdBase) {
+    return INVALID_HANDLE_VALUE;
+  }
   return reinterpret_cast<HANDLE>(_get_osfhandle(hostFd));
 }
 
@@ -240,7 +292,25 @@ inline int openFile(const char *path, unsigned flags, unsigned mode) {
   return fd;
 }
 
-inline bool closeFile(int hostFd) { return _close(hostFd) == 0; }
+inline bool closeFile(int hostFd) {
+  if (hostFd >= detail::kSharedMemoryFdBase) {
+    std::lock_guard lock(detail::sharedMemoryMutex);
+    auto it = detail::sharedMemories.find(hostFd);
+    if (it == detail::sharedMemories.end()) {
+      errno = EBADF;
+      return false;
+    }
+
+    // Views keep the section alive until they are unmapped.
+    if (it->second.section != nullptr) {
+      CloseHandle(it->second.section);
+    }
+    detail::sharedMemories.erase(it);
+    return true;
+  }
+
+  return _close(hostFd) == 0;
+}
 
 inline std::int64_t readFile(int hostFd, std::span<const IoVec> buffers,
                              std::int64_t offset) {
@@ -262,7 +332,52 @@ inline std::int64_t writeFile(int hostFd, std::span<const IoVec> buffers,
       });
 }
 
+inline int createSharedMemory(const char *, std::uint64_t size) {
+  // TODO(windows-port): name the section after the path so that other guest
+  // processes can open it.
+  HANDLE section = nullptr;
+  if (size != 0) {
+    section = detail::createSection(size);
+    if (section == nullptr) {
+      detail::setErrnoFromLastError();
+      return -1;
+    }
+  }
+
+  std::lock_guard lock(detail::sharedMemoryMutex);
+  auto fd = detail::nextSharedMemoryFd++;
+  detail::sharedMemories[fd] = {section, size};
+  return fd;
+}
+
 inline bool truncateFile(int hostFd, std::uint64_t size) {
+  if (hostFd >= detail::kSharedMemoryFdBase) {
+    // A section cannot be resized or have its pages discarded, so a new
+    // zero-filled one replaces it. Existing views keep the old memory, as
+    // they do on Linux for pages past a shrunk end.
+    std::lock_guard lock(detail::sharedMemoryMutex);
+    auto it = detail::sharedMemories.find(hostFd);
+    if (it == detail::sharedMemories.end()) {
+      errno = EBADF;
+      return false;
+    }
+
+    HANDLE section = nullptr;
+    if (size != 0) {
+      section = detail::createSection(size);
+      if (section == nullptr) {
+        detail::setErrnoFromLastError();
+        return false;
+      }
+    }
+
+    if (it->second.section != nullptr) {
+      CloseHandle(it->second.section);
+    }
+    it->second = {section, size};
+    return true;
+  }
+
   // Guest memory is backed by huge files that are mostly holes, as ftruncate()
   // makes them on Linux. NTFS only leaves holes in sparse files.
   DWORD returned;
@@ -296,6 +411,15 @@ inline bool redirectStandardOutput(const char *path) {
 }
 
 inline bool statFile(int hostFd, FileStat &result) {
+  if (detail::SharedMemory memory; detail::findSharedMemory(hostFd, memory)) {
+    result = {};
+    result.mode = 0100000 | 0600; // S_IFREG
+    result.nlink = 1;
+    result.size = static_cast<std::int64_t>(memory.size);
+    result.blockSize = 4096;
+    return true;
+  }
+
   auto handle = detail::osHandle(hostFd);
   if (handle == INVALID_HANDLE_VALUE) {
     errno = EBADF;
@@ -341,27 +465,126 @@ inline bool statFile(int hostFd, FileStat &result) {
   return true;
 }
 
+namespace detail {
+inline void *mapSharedMemory(void *address, std::size_t size, int prot,
+                             const SharedMemory &memory, std::uint64_t offset) {
+  if (memory.section == nullptr || offset + size > memory.size) {
+    errno = EINVAL;
+    return nullptr;
+  }
+
+  if (address != nullptr) {
+    if (!rx::mem::mapSection(address, size, prot, memory.section, offset,
+                             true)) {
+      setErrnoFromLastError();
+      return nullptr;
+    }
+    return address;
+  }
+
+  auto result = MapViewOfFile(memory.section,
+                              FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE,
+                              static_cast<DWORD>(offset >> 32),
+                              static_cast<DWORD>(offset), size);
+  if (result == nullptr ||
+      VirtualAlloc(result, size, MEM_COMMIT, PAGE_EXECUTE_READWRITE) ==
+          nullptr) {
+    setErrnoFromLastError();
+    if (result != nullptr) {
+      UnmapViewOfFile(result);
+    }
+    return nullptr;
+  }
+
+  rx::mem::protect(result, size, prot);
+  return result;
+}
+
+inline void *mapFileFixed(void *address, std::size_t size, int prot,
+                          bool shared, int hostFd, HANDLE handle,
+                          std::uint64_t offset) {
+  auto length = fileSize(hostFd);
+  std::uint64_t available =
+      length > 0 && static_cast<std::uint64_t>(length) > offset
+          ? static_cast<std::uint64_t>(length) - offset
+          : 0;
+
+  if (!shared) {
+    // MAP_PRIVATE: a private copy of the file contents. Later writes to the
+    // file do not show through, which guest code does not rely on.
+    if (rx::mem::map(address, size, rx::mem::kProtRead | rx::mem::kProtWrite,
+                     0) == rx::mem::kMapFailed) {
+      setErrnoFromLastError();
+      return nullptr;
+    }
+
+    auto toRead = std::min<std::uint64_t>(size, available);
+    if (toRead != 0 &&
+        readFile(hostFd, address, toRead, static_cast<std::int64_t>(offset)) <
+            0) {
+      auto error = errno;
+      rx::mem::unmap(address, size);
+      errno = error;
+      return nullptr;
+    }
+
+    rx::mem::protect(address, size, prot);
+    return address;
+  }
+
+  auto page = rx::mem::pageSize;
+  std::size_t fileLength =
+      std::min<std::uint64_t>(size, (available + page - 1) / page * page);
+
+  if (fileLength != 0) {
+    auto section =
+        CreateFileMappingW(handle, nullptr, PAGE_READWRITE, 0, 0, nullptr);
+    if (section == nullptr) {
+      section =
+          CreateFileMappingW(handle, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    }
+    if (section == nullptr) {
+      setErrnoFromLastError();
+      return nullptr;
+    }
+
+    bool mapped =
+        rx::mem::mapSection(address, fileLength, prot, section, offset, false);
+    CloseHandle(section);
+    if (!mapped) {
+      setErrnoFromLastError();
+      return nullptr;
+    }
+  }
+
+  // Past the end of the file Linux raises SIGBUS; here the pages read as
+  // zeros.
+  if (fileLength < size &&
+      rx::mem::map(static_cast<char *>(address) + fileLength,
+                   size - fileLength, prot, 0) == rx::mem::kMapFailed) {
+    setErrnoFromLastError();
+    return nullptr;
+  }
+
+  return address;
+}
+} // namespace detail
+
 inline void *mapFile(void *address, std::size_t size, int prot, bool shared,
                      int hostFd, std::uint64_t offset) {
-  if (address != nullptr) {
-    // TODO(windows-port): mapping over reserved guest memory needs
-    // placeholder views (VirtualAlloc2 + MapViewOfFile3).
-    static bool reported = false;
-    if (!reported) {
-      reported = true;
-      std::fputs("rpcsx: mapping guest memory at a fixed address is not "
-                 "implemented on Windows yet (see the Windows port roadmap in "
-                 "README.md)\n",
-                 stderr);
-    }
-    errno = ENOSYS;
-    return nullptr;
+  if (detail::SharedMemory memory; detail::findSharedMemory(hostFd, memory)) {
+    return detail::mapSharedMemory(address, size, prot, memory, offset);
   }
 
   auto handle = detail::osHandle(hostFd);
   if (handle == INVALID_HANDLE_VALUE) {
     errno = EBADF;
     return nullptr;
+  }
+
+  if (address != nullptr) {
+    return detail::mapFileFixed(address, size, prot, shared, hostFd, handle,
+                                offset);
   }
 
   auto mapping = CreateFileMappingW(
@@ -393,8 +616,8 @@ inline void *mapFile(void *address, std::size_t size, int prot, bool shared,
   return result;
 }
 
-inline bool unmapFile(void *address, std::size_t) {
-  if (!UnmapViewOfFile(address)) {
+inline bool unmapFile(void *address, std::size_t size) {
+  if (!rx::mem::unmap(address, size)) {
     detail::setErrnoFromLastError();
     return false;
   }

@@ -727,6 +727,14 @@ static void applyLogLevelFromEnv() {
 }
 
 int main(int argc, const char *argv[]) {
+#ifdef _WIN32
+  // The C runtime fully buffers stdout when it is not a console (line
+  // buffering is not supported), so output would be lost on abort() and
+  // interleave badly with stderr.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
+  // Report crashes from the start; Linux installs its handlers later.
+  setupSigHandlers();
+#endif
   applyLogLevelFromEnv();
 
   if (argc == 2) {

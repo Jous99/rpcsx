@@ -3,6 +3,7 @@
 // Windows implementation of rpcsx/host/Memory.hpp. Include that header instead.
 
 #include "rpcsx/host/windows/Windows.hpp"
+#include "rx/mem.hpp"
 #include <cstdio>
 #include <cstring>
 
@@ -25,28 +26,10 @@ inline bool unmapShared(void *address, std::size_t) {
   return VirtualFree(address, 0, MEM_RELEASE) != FALSE;
 }
 
-// TODO(windows-port): this only works inside a range reserved with
-// VirtualAlloc; replacing part of a file view needs placeholders.
+// Inside ranges reserved with rx::mem::reserve the new memory is a view of
+// its own section, so it can later be replaced in parts like any mapping.
 inline bool mapAnonymousFixed(void *address, std::size_t size, int prot) {
-  DWORD protection = PAGE_NOACCESS;
-  if (prot & 4) {
-    protection = (prot & 2) ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ;
-  } else if (prot & 2) {
-    protection = PAGE_READWRITE;
-  } else if (prot & 1) {
-    protection = PAGE_READONLY;
-  }
-
-  // Pages that were already committed keep their contents: clear them while
-  // writable, then apply the requested protection.
-  if (VirtualAlloc(address, size, MEM_COMMIT, PAGE_READWRITE) != address) {
-    return false;
-  }
-
-  std::memset(address, 0, size);
-
-  DWORD oldProtection;
-  return VirtualProtect(address, size, protection, &oldProtection) != FALSE;
+  return rx::mem::map(address, size, prot, 0) != rx::mem::kMapFailed;
 }
 
 inline void printMemoryMap() {

@@ -111,6 +111,21 @@ inline bool truncateFile(int hostFd, std::uint64_t size) {
   return ::ftruncate(hostFd, size) == 0;
 }
 
+inline int createSharedMemory(const char *path, std::uint64_t size) {
+  int fd = ::open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+  if (fd < 0) {
+    return -1;
+  }
+
+  if (::ftruncate(fd, size) != 0) {
+    int error = errno;
+    ::close(fd);
+    errno = error;
+    return -1;
+  }
+  return fd;
+}
+
 inline bool redirectStandardOutput(const char *path) {
   int fd = ::open(path, O_CREAT | O_TRUNC | O_WRONLY, 0666);
   if (fd < 0) {

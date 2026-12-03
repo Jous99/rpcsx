@@ -12,7 +12,9 @@
 #include "rpcsx/host/Context.hpp"
 #include "rpcsx/host/windows/Windows.hpp"
 #include <cinttypes>
+#include <csignal>
 #include <cstdio>
+#include <cstdlib>
 
 static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
   auto record = exception->ExceptionRecord;
@@ -56,10 +58,28 @@ static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
   return EXCEPTION_CONTINUE_SEARCH;
 }
 
+static void printHostStackTrace(const char *reason) {
+  std::fprintf(stderr, "rpcsx: %s\n", reason);
+  rpcsx::host::NativeContext context;
+  RtlCaptureContext(&context.cpu);
+  rx::printStackTrace(&context, orbis::g_currentThread, 2);
+}
+
 void setupSigHandlers() {
   static bool installed = false;
-  if (!installed) {
-    AddVectoredExceptionHandler(1, handleException);
-    installed = true;
+  if (installed) {
+    return;
   }
+  installed = true;
+
+  AddVectoredExceptionHandler(1, handleException);
+
+  // abort() and C runtime checks end the process with a fail-fast that no
+  // exception handler sees, so report them here.
+  std::signal(SIGABRT, [](int) { printHostStackTrace("abort() called"); });
+  _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
+  _set_invalid_parameter_handler([](const wchar_t *, const wchar_t *,
+                                    const wchar_t *, unsigned, uintptr_t) {
+    printHostStackTrace("invalid parameter passed to the C runtime");
+  });
 }

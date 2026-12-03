@@ -124,8 +124,13 @@ function(target_base_address target address)
     set_target_properties(${target} PROPERTIES POSITION_INDEPENDENT_CODE off)
 
     if(WIN32)
-        # PE image: fixed base, and no ASLR so the base is honoured.
-        target_link_options(${target} PUBLIC "LINKER:/BASE:${address}" "LINKER:/DYNAMICBASE:NO")
+        # The point of the base is to keep the host out of the low guest
+        # address space. On Windows a fixed base (no ASLR) does the opposite:
+        # the loader then places the process heap and thread stacks bottom-up
+        # from the lowest free address, where guest executables are linked.
+        # With high-entropy ASLR the image and those allocations go high, and
+        # the preferred base stays above 4 GB as high-entropy ASLR wants.
+        target_link_options(${target} PUBLIC "LINKER:/BASE:${address}" "LINKER:/DYNAMICBASE" "LINKER:/HIGHENTROPYVA")
     elseif(CMAKE_CXX_COMPILER_LINKER_ID MATCHES "^(LLD|MOLD)$")
         target_link_options(${target} PUBLIC "LINKER:--image-base=${address}")
     else()
@@ -271,6 +276,10 @@ if(WIN32 AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     if(EXISTS "${CLANG_BUILTINS_LIBRARY}")
         link_libraries("${CLANG_BUILTINS_LIBRARY}")
     endif()
+
+    # Line tables in PDBs, so crash reports can name functions and lines.
+    add_compile_options(-gline-tables-only -gcodeview)
+    add_link_options(-g)
 endif()
 
 add_subdirectory(3rdparty EXCLUDE_FROM_ALL)

@@ -406,10 +406,9 @@ orbis::IoDevice *createDmemCharacterDevice(int index) {
   newDevice->dmemTotalSize = dmemSize;
 
   auto path = rx::format("{}/dmem-{}", rx::getShmPath(), index);
-  auto shmFd = rpcsx::host::openFile(
-      path.c_str(), rpcsx::host::kOpenReadWrite | rpcsx::host::kOpenCreate);
+  auto shmFd = rpcsx::host::createSharedMemory(path.c_str(), dmemSize);
 
-  if (shmFd < 0 || !rpcsx::host::truncateFile(shmFd, dmemSize)) {
+  if (shmFd < 0) {
     std::perror(path.c_str());
     std::abort();
   }

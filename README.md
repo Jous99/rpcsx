@@ -334,12 +334,12 @@ implementation:
 | Wait/wake on an address (`rx::shared_atomic32`) | `futex` | `WaitOnAddress` | ⚠️ Same process only |
 | Catching guest syscalls | Syscall User Dispatch (`prctl` + `SIGSYS`) | Rewrite each `syscall` instruction when a module is loaded | ❌ |
 | Guest TLS (`fs` base) | `wrfsbase` | Rewrite `fs:` accesses when a module is loaded | ❌ |
-| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers, `SuspendThread` / APCs | ⚠️ GPU cache faults only |
-| Guest memory shared between processes | 1 TB `memfd` mapped at fixed addresses | Section objects and placeholders (`VirtualAlloc2`, `MapViewOfFile3`) | ❌ |
+| Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers, `SuspendThread` / APCs | ⚠️ GPU cache faults and stack traces (DbgHelp) only |
+| Guest memory at fixed addresses | 1 TB `memfd` mapped with `MAP_FIXED` | Paging-file sections mapped over placeholders (`VirtualAlloc2`, `MapViewOfFile3`); the guest range is reserved from the entry point | ✅ One process; ❌ shared between processes |
 | Kernel heap shared between processes | `MAP_SHARED` heap inherited through `fork` | Named section mapped at the same address in every process | ❌ |
 | Guest processes | `fork()` | `CreateProcess` of `rpcsx.exe` plus state handoff | ❌ Returns `ENOSYS` |
 | Cross-process wait/wake | `futex` on shared memory | Shared-memory wait queues with named events | ❌ |
-| Host files (`/dev`, VFS) | POSIX `open` / `read` / `getdents` | Win32 file API | ✅ Except mappings at fixed addresses |
+| Host files (`/dev`, VFS) | POSIX `open` / `read` / `getdents` | Win32 file API | ✅ |
 | Local sockets | `AF_UNIX` | `AF_UNIX` in Winsock | ❌ Returns `ENOSYS` |
 | Unwinding through guest code | `__register_frame` | `RtlAddFunctionTable` | ❌ |
 | Audio | ALSA | WASAPI | ⚠️ Silent output device |

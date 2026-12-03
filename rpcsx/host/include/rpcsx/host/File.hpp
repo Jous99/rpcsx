@@ -64,6 +64,13 @@ inline std::int64_t writeFile(int hostFd, const void *data, std::size_t size,
 
 inline bool truncateFile(int hostFd, std::uint64_t size);
 
+// Creates the zero-filled memory object at `path` that guest memory, direct
+// memory and similar areas are mapped from with mapFile(). It is a file of
+// `size` bytes on Linux and a paging-file section on Windows, so it only
+// supports mapFile(), truncateFile(), statFile() and closeFile(). Returns a
+// host descriptor, or -1.
+inline int createSharedMemory(const char *path, std::uint64_t size);
+
 // Sends the standard output and error of this process to a new file at `path`.
 inline bool redirectStandardOutput(const char *path);
 
