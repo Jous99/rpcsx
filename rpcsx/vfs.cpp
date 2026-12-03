@@ -297,10 +297,9 @@ orbis::ErrorCode vfs::createSymlink(std::string_view target,
     }
 
     std::error_code ec;
-    std::filesystem::create_symlink(
-        std::filesystem::absolute(fromHost->hostPath + "/" +
-                                  fromDevPath.c_str()),
-        targetHost->hostPath + "/" + toDevPath.c_str(), ec);
+    createHostSymlink(std::filesystem::absolute(fromHost->hostPath + "/" +
+                                                fromDevPath.c_str()),
+                      targetHost->hostPath + "/" + toDevPath.c_str(), ec);
     return convertErrorCode(ec);
   }
 

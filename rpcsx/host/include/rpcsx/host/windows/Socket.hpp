@@ -20,14 +20,6 @@ namespace rpcsx::host {
 inline constexpr bool kHasUnixSockets = true;
 
 namespace detail {
-inline bool startWinsock() {
-  static const bool started = [] {
-    WSADATA data;
-    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
-  }();
-  return started;
-}
-
 inline int errnoFromWinsock(int error) {
   switch (error) {
   case WSAEINTR:

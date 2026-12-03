@@ -8,6 +8,7 @@
 
 #include "rpcsx/host/windows/Windows.hpp"
 #include "rx/mem.hpp"
+#include <winsock2.h>
 #include <algorithm>
 #include <cerrno>
 #include <cstdio>
@@ -212,10 +213,72 @@ std::int64_t transferFile(int hostFd, std::span<const IoVec> buffers,
 }
 } // namespace detail
 
-// TODO(windows-port): report readiness for pipes and sockets once they are
-// ported; until then kqueue filters on host files stay idle.
-inline bool isReadReady(int) { return false; }
-inline bool isWriteReady(int) { return false; }
+namespace detail {
+#pragma comment(lib, "ws2_32.lib")
+
+// Sockets (rpcsx/host/Socket.hpp) are descriptors too, and a forked process
+// gets them from its parent before it made any Winsock call.
+inline bool startWinsock() {
+  static const bool started = [] {
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+  }();
+  return started;
+}
+
+// Whether `events` (POLLRDNORM or POLLWRNORM) are ready on the descriptor;
+// what select() with no timeout says on Linux.
+inline bool isReady(int hostFd, short events) {
+  if (hostFd >= kSharedMemoryFdBase) {
+    return true;
+  }
+
+  auto handle = osHandle(hostFd);
+  if (handle == INVALID_HANDLE_VALUE) {
+    return false;
+  }
+
+  switch (GetFileType(handle)) {
+  case FILE_TYPE_DISK:
+    return true;
+
+  case FILE_TYPE_CHAR:
+    return events == POLLWRNORM || WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+
+  case FILE_TYPE_PIPE: {
+    // Sockets are pipes to GetFileType(). A listening socket is readable
+    // when a connection waits, as on Linux.
+    startWinsock();
+    WSAPOLLFD poll{};
+    poll.fd = reinterpret_cast<SOCKET>(handle);
+    poll.events = events;
+    auto result = WSAPoll(&poll, 1, 0);
+    if (result != SOCKET_ERROR) {
+      return result > 0;
+    }
+
+    if (events == POLLWRNORM) {
+      return true;
+    }
+    DWORD available = 0;
+    if (!PeekNamedPipe(handle, nullptr, 0, nullptr, &available, nullptr)) {
+      return true; // broken: a read returns at once
+    }
+    return available != 0;
+  }
+
+  default:
+    return false;
+  }
+}
+} // namespace detail
+
+inline bool isReadReady(int hostFd) {
+  return detail::isReady(hostFd, POLLRDNORM);
+}
+inline bool isWriteReady(int hostFd) {
+  return detail::isReady(hostFd, POLLWRNORM);
+}
 
 inline int openFile(const char *path, unsigned flags, unsigned mode) {
   DWORD access = 0;

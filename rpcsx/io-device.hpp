@@ -5,6 +5,7 @@
 #include "orbis/file.hpp"
 #include "rx/Rc.hpp"
 #include <cstdint>
+#include <filesystem>
 #include <system_error>
 
 struct HostFsDevice : orbis::IoDevice {
@@ -28,6 +29,12 @@ struct HostFsDevice : orbis::IoDevice {
 };
 
 orbis::ErrorCode convertErrorCode(const std::error_code &code);
+
+// Makes `linkPath` a host symbolic link to `target`; on Windows a link to a
+// directory may be a junction.
+void createHostSymlink(const std::filesystem::path &target,
+                       const std::filesystem::path &linkPath,
+                       std::error_code &ec);
 orbis::ErrorCode convertErrno();
 orbis::IoDevice *createHostIoDevice(orbis::kstring hostPath,
                                     orbis::kstring virtualPath);

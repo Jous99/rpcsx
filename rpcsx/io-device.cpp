@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <filesystem>
 #include <optional>
@@ -204,7 +205,103 @@ orbis::ErrorCode convertErrorCode(const std::error_code &code) {
   if (!code) {
     return {};
   }
-  return convertErrc(static_cast<std::errc>(code.value()));
+  // std::filesystem reports host errors (Win32 codes on Windows); their
+  // portable condition is an errno value.
+  return convertErrc(
+      static_cast<std::errc>(code.default_error_condition().value()));
+}
+
+void createHostSymlink(const std::filesystem::path &target,
+                       const std::filesystem::path &linkPath,
+                       std::error_code &ec) {
+#ifdef _WIN32
+  // Symbolic links need an administrator or Developer Mode on Windows, and
+  // links to directories (the nullfs mounts of the guest) are what the guest
+  // makes: a junction does that without privileges.
+  ec.clear();
+  if (!std::filesystem::is_directory(target, ec)) {
+    std::filesystem::create_symlink(target, linkPath, ec);
+    return;
+  }
+
+  std::filesystem::create_directory_symlink(target, linkPath, ec);
+  if (!ec) {
+    return;
+  }
+
+  auto absoluteTarget = std::filesystem::absolute(target, ec);
+  if (ec) {
+    return;
+  }
+  absoluteTarget.make_preferred();
+
+  if (!std::filesystem::create_directory(linkPath, ec)) {
+    if (!ec) {
+      ec = std::make_error_code(std::errc::file_exists);
+    }
+    return;
+  }
+
+  HANDLE handle = CreateFileW(linkPath.c_str(), GENERIC_WRITE, 0, nullptr,
+                              OPEN_EXISTING,
+                              FILE_FLAG_OPEN_REPARSE_POINT |
+                                  FILE_FLAG_BACKUP_SEMANTICS,
+                              nullptr);
+  if (handle == INVALID_HANDLE_VALUE) {
+    ec.assign(static_cast<int>(GetLastError()), std::system_category());
+    std::filesystem::remove(linkPath);
+    return;
+  }
+
+  // REPARSE_DATA_BUFFER for IO_REPARSE_TAG_MOUNT_POINT: the NT path
+  // ("\??\C:\...") and the displayed path, each NUL-terminated.
+  std::wstring substitute = L"\\??\\" + absoluteTarget.wstring();
+  std::wstring print = absoluteTarget.wstring();
+  auto substituteBytes = static_cast<WORD>(substitute.size() * sizeof(WCHAR));
+  auto printBytes = static_cast<WORD>(print.size() * sizeof(WCHAR));
+
+  struct MountPointHeader {
+    DWORD reparseTag;
+    WORD reparseDataLength;
+    WORD reserved;
+    WORD substituteNameOffset;
+    WORD substituteNameLength;
+    WORD printNameOffset;
+    WORD printNameLength;
+  };
+
+  std::vector<std::byte> buffer(sizeof(MountPointHeader) + substituteBytes +
+                                printBytes + 2 * sizeof(WCHAR));
+  auto header = reinterpret_cast<MountPointHeader *>(buffer.data());
+  header->reparseTag = IO_REPARSE_TAG_MOUNT_POINT;
+  header->reparseDataLength =
+      static_cast<WORD>(buffer.size() - offsetof(MountPointHeader, reserved) -
+                        sizeof(WORD));
+  header->substituteNameOffset = 0;
+  header->substituteNameLength = substituteBytes;
+  header->printNameOffset = static_cast<WORD>(substituteBytes + sizeof(WCHAR));
+  header->printNameLength = printBytes;
+  auto names = reinterpret_cast<WCHAR *>(header + 1);
+  std::memcpy(names, substitute.c_str(), substituteBytes + sizeof(WCHAR));
+  std::memcpy(reinterpret_cast<std::byte *>(names) +
+                  header->printNameOffset,
+              print.c_str(), printBytes + sizeof(WCHAR));
+
+  DWORD returned = 0;
+  if (!DeviceIoControl(handle, FSCTL_SET_REPARSE_POINT, buffer.data(),
+                       static_cast<DWORD>(buffer.size()), nullptr, 0,
+                       &returned, nullptr)) {
+    ec.assign(static_cast<int>(GetLastError()), std::system_category());
+    CloseHandle(handle);
+    std::filesystem::remove(linkPath);
+    return;
+  }
+
+  CloseHandle(handle);
+  ec.clear();
+#else
+  std::filesystem::create_symlink(target, linkPath, ec);
+#endif
 }
 
 orbis::ErrorCode convertErrno() {
@@ -843,9 +940,8 @@ orbis::ErrorCode HostFsDevice::createSymlink(const char *linkPath,
                                              const char *target,
                                              orbis::Thread *thread) {
   std::error_code ec;
-  std::filesystem::create_symlink(
-      std::filesystem::absolute(hostPath + "/" + linkPath),
-      hostPath + "/" + target, ec);
+  createHostSymlink(std::filesystem::absolute(hostPath + "/" + linkPath),
+                    hostPath + "/" + target, ec);
   return convertErrorCode(ec);
 }
 
