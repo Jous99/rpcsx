@@ -2,9 +2,9 @@
 
 An experimental fork of [RPCSX](https://github.com/RPCSX/rpcsx) focused on
 booting the **PlayStation 4 system software** — from `mini-syscore.elf` up to
-the system UI (ShellCore / ShellUI) — on Linux, as a stepping stone towards
-emulating the PS5 system software, which shares most of the same kernel and
-userland architecture.
+the system UI (ShellCore / ShellUI) — on Linux, with a native Windows port in
+progress, as a stepping stone towards emulating the PS5 system software, which
+shares most of the same kernel and userland architecture.
 
 > [!WARNING]
 > This is research software under heavy development. It does not run games
@@ -16,6 +16,8 @@ userland architecture.
 
 - [Overview](#overview)
 - [Project status](#project-status)
+- [Platforms](#platforms)
+- [PS5 roadmap](#ps5-roadmap)
 - [Requirements](#requirements)
 - [Building](#building)
 - [Preparing the firmware](#preparing-the-firmware)
@@ -60,11 +62,48 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 | Video decode/encode daemons (SceVdecProxy / SceVencProxy) | ⚠️ In progress — their exit makes SysCore shut down |
 | Intermittent SIGBUS in ShellCore / ShellUI | ❌ Under investigation |
 | Games | ❌ Out of scope for now |
+| Windows host (native, no WSL) | 🚧 Port in progress on the `windows-port` branch |
+| PS5 system software | 🚧 In progress — waiting for a PS5 system software dump |
+
+## Platforms
+
+| Host | Status |
+|---|---|
+| Linux x86-64 | ✅ Supported; this is where the system software boots today |
+| Windows 10/11 x86-64 | 🚧 Native port in progress (branch `windows-port`) |
+| WSL2 | ⚠️ Runs the Linux build with software rendering only |
+
+The emulator stays a single code base for every host. Host-specific code
+(threads, signals and exceptions, memory mapping, files, sockets) lives behind
+a small host layer under `rpcsx/host/`, with one implementation per OS. The
+Windows port replaces the Linux-only mechanisms RPCSX relies on:
+
+| Linux mechanism | Windows replacement |
+|---|---|
+| Syscall User Dispatch (`SIGSYS`) to catch guest syscalls | Rewriting guest `syscall` instructions when modules load |
+| `wrfsbase` for the guest TLS | Rewriting guest `fs:` accesses |
+| Signals (`SIGSEGV`, `SIGUSR1`) | Vectored exception handlers, thread suspension |
+| `fork()` for guest processes | `CreateProcess` with a shared kernel heap |
+| `mmap` of shared memory files | Sections and placeholder views (`MapViewOfFile3`) |
+| ALSA / sox audio | WASAPI |
+
+Windows builds use Visual Studio 2026 with its Clang tools. The port is not
+usable yet; see the `windows-port` branch README for its milestones.
+
+## PS5 roadmap
+
+The PS5 kernel and userland are close relatives of the PS4 ones, so most of
+this fork's work (Orbis kernel, IPMI, system daemons, GPU command processing)
+carries over. PS5 support has started in the code (for example the `Ps5`
+firmware type and the PS5-only IPMI services), but it cannot be brought up or
+tested yet: it needs a **PS5 system software dump from a console we own**.
+Until one is available, the PS4 system software remains the test target.
 
 ## Requirements
 
 - **Host:** Linux x86-64 (tested on Ubuntu 24.04 and 26.04). WSL2 works with
-  software rendering only.
+  software rendering only. A native Windows port is in progress (see
+  [Platforms](#platforms)).
 - **Compiler:** GCC 14 or newer (GCC 15 tested), CMake ≥ 3.20, Ninja.
 - **GPU:** Vulkan 1.3 driver exposing at least:
   - `VK_EXT_shader_object`
