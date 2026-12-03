@@ -57,29 +57,42 @@ static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
   case EXCEPTION_PRIV_INSTRUCTION:
   case EXCEPTION_INT_DIVIDE_BY_ZERO:
   case EXCEPTION_STACK_OVERFLOW: {
-    std::fprintf(stderr, " [%s] %u: Exception %#lx, address=%p\n",
-                 orbis::g_currentThread ? "guest" : "host",
-                 orbis::g_currentThread
-                     ? static_cast<unsigned>(orbis::g_currentThread->tid)
-                     : static_cast<unsigned>(GetCurrentThreadId()),
-                 static_cast<unsigned long>(record->ExceptionCode),
-                 record->ExceptionAddress);
-
-    rpcsx::host::NativeContext context;
-    context.cpu = *exception->ContextRecord;
-    rx::printStackTrace(&context, orbis::g_currentThread, 2);
+    bool isAccessViolation =
+        record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
+        record->NumberParameters >= 2;
+    std::uint64_t accessType =
+        isAccessViolation ? record->ExceptionInformation[0] : 0;
+    auto faultAddress =
+        isAccessViolation
+            ? static_cast<std::uint64_t>(record->ExceptionInformation[1])
+            : reinterpret_cast<std::uint64_t>(record->ExceptionAddress);
 
     if (auto guestSigno = toGuestSigno(record->ExceptionCode)) {
-      std::uint64_t accessType =
-          record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
-                  record->NumberParameters >= 1
-              ? record->ExceptionInformation[0]
-              : 0;
       if (rx::thread::redirectGuestFault(*guestSigno, exception->ContextRecord,
                                          accessType)) {
         return EXCEPTION_CONTINUE_EXECUTION;
       }
     }
+
+    // This handler runs on the stack of the faulting thread, which may be a
+    // guest stack where reporting cannot run: report from the host stack.
+    if (rx::thread::redirectGuestCrash(exception->ContextRecord,
+                                       record->ExceptionCode, faultAddress)) {
+      return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    std::fprintf(stderr, " [%s] %u: Exception %#lx at %p, address=%#llx\n",
+                 orbis::g_currentThread ? "guest" : "host",
+                 orbis::g_currentThread
+                     ? static_cast<unsigned>(orbis::g_currentThread->tid)
+                     : static_cast<unsigned>(GetCurrentThreadId()),
+                 static_cast<unsigned long>(record->ExceptionCode),
+                 record->ExceptionAddress,
+                 static_cast<unsigned long long>(faultAddress));
+
+    rpcsx::host::NativeContext context;
+    context.cpu = *exception->ContextRecord;
+    rx::printStackTrace(&context, orbis::g_currentThread, 2);
     break;
   }
 

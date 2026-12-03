@@ -30,8 +30,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <map>
-#include <memory>
-#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -50,42 +48,6 @@ int guestExec(orbis::Thread *mainThread,
               std::span<std::string> argv, std::span<std::string> envp);
 
 namespace {
-#ifdef _WIN32
-// Children created by fork() that run in this host process until they call
-// execve() or exit(), and what their parent waits on (see spawn.hpp).
-std::mutex gVforkChildrenMutex;
-std::map<orbis::Process *, std::shared_ptr<std::atomic<bool>>> gVforkChildren;
-
-std::shared_ptr<std::atomic<bool>> takeVforkChild(orbis::Process *process) {
-  std::lock_guard lock(gVforkChildrenMutex);
-  auto it = gVforkChildren.find(process);
-  if (it == gVforkChildren.end()) {
-    return nullptr;
-  }
-  auto done = it->second;
-  gVforkChildren.erase(it);
-  return done;
-}
-
-bool isVforkChild(orbis::Process *process) {
-  std::lock_guard lock(gVforkChildrenMutex);
-  return gVforkChildren.contains(process);
-}
-
-// Lets the parent of a vfork child go on and ends the host thread of the
-// child, which now lives elsewhere or exited.
-[[noreturn]] void leaveVforkChild(orbis::Thread *thread,
-                                  std::shared_ptr<std::atomic<bool>> done) {
-  {
-    std::lock_guard lock(thread->tproc->mtx);
-    thread->tproc->threadsMap.close(thread->tid - thread->tproc->pid);
-  }
-  orbis::g_currentThread = nullptr;
-  done->store(true);
-  done->notify_all();
-  ExitThread(0);
-}
-#endif
 static std::pair<SysResult, rx::Ref<Module>>
 loadPrx(orbis::Thread *thread, std::string_view name, bool relocate,
         std::map<std::string, Module *, std::less<>> &loadedObjects,
@@ -203,14 +165,14 @@ std::string getAbsolutePath(std::string path, Thread *thread) {
     path = "/" + std::string(thread->tproc->cwd) + "/" + path;
   }
 
-  path = std::filesystem::path(path).lexically_normal().string();
+  path = std::filesystem::path(path).lexically_normal().generic_string();
 
   if (!path.starts_with("/dev") &&
       !path.starts_with("/system")) { // fixme: implement devfs mount
     path = std::string(thread->tproc->root) + "/" + path;
   }
 
-  return std::filesystem::path(path).lexically_normal().string();
+  return std::filesystem::path(path).lexically_normal().generic_string();
 }
 
 orbis::SysResult mmap(orbis::Thread *thread, orbis::caddr_t addr,
@@ -754,14 +716,6 @@ orbis::SysResult exit(orbis::Thread *thread, orbis::sint status) {
   std::printf("Requested exit with status %d\n", status);
   thread->tproc->exitStatus = status;
   thread->tproc->event.emit(orbis::kEvFiltProc, orbis::kNoteExit, status);
-#ifdef _WIN32
-  if (auto done = takeVforkChild(thread->tproc)) {
-    // TODO(windows-port): report the exit to wait4() of the parent.
-    std::printf("vfork child %d exited before execve\n",
-                static_cast<int>(thread->tproc->pid));
-    leaveVforkChild(thread, std::move(done));
-  }
-#endif
   std::exit(status);
 }
 
@@ -818,12 +772,11 @@ SysResult fork(Thread *thread, slong flags) {
   *flag = false;
 
 #ifdef _WIN32
-  // No fork() on Windows: run the child here until it calls execve(), with
-  // vfork semantics (see spawn.hpp).
+  // No fork() on Windows: a new host process copies the guest side of this
+  // one (see spawn.hpp).
   kfree(flag, sizeof(*flag));
   {
     auto process = orbis::createProcess(thread->tproc, childPid);
-    process->hostPid = rpcsx::host::currentProcessId();
     process->sysent = thread->tproc->sysent;
     process->onSysEnter = thread->tproc->onSysEnter;
     process->onSysExit = thread->tproc->onSysExit;
@@ -838,6 +791,9 @@ SysResult fork(Thread *thread, slong flags) {
         std::abort();
       }
     }
+    for (auto [signo, action] : thread->tproc->sigActions) {
+      process->sigActions[signo] = action;
+    }
 
     if (flags & RFFDG) {
       std::lock_guard lock(thread->tproc->fileDescriptors.mutex);
@@ -848,38 +804,37 @@ SysResult fork(Thread *thread, slong flags) {
       }
     }
 
+    auto info = knew<rpcsx::ForkInfo>();
+    info->process = process;
+    info->parentHostPid = rpcsx::host::currentProcessId();
+
     // The child returns from the same syscall with 0 in rax and 1 in rdx.
-    auto context = rpcsx::host::createContext();
-    *context = *rpcsx::host::nativeContext(thread->context);
-    rpcsx::host::writeRegister(context, orbis::RegisterId::rax, 0);
-    rpcsx::host::writeRegister(context, orbis::RegisterId::rdx, 1);
+    info->context = *rpcsx::host::nativeContext(thread->context);
+    rpcsx::host::writeRegister(&info->context, orbis::RegisterId::rax, 0);
+    rpcsx::host::writeRegister(&info->context, orbis::RegisterId::rdx, 1);
     rpcsx::host::writeRegister(
-        context, orbis::RegisterId::rflags,
-        rpcsx::host::readRegister(context, orbis::RegisterId::rflags) &
+        &info->context, orbis::RegisterId::rflags,
+        rpcsx::host::readRegister(&info->context, orbis::RegisterId::rflags) &
             ~std::uint64_t{1}); // carry: no error
+    info->threadName = thread->name;
+    info->fsBase = thread->fsBase;
+    info->stackStart = thread->stackStart;
+    info->stackEnd = thread->stackEnd;
+    info->sigMask = thread->sigMask;
+    info->guestTlsSlot = rx::thread::guestTlsSlot();
+    vfs::exportMounts(info->mounts);
+    vm::forEachMappedRange([&](std::uint64_t address, std::uint64_t size,
+                               std::int32_t prot) {
+      info->regions.push_back({address, size, prot});
+    });
+    rpcsx::host::forEachInheritableFd(
+        [&](const rpcsx::host::InheritedFd &fd) { info->fds.push_back(fd); });
 
-    auto childThread = orbis::createThread(process, thread->name);
-    childThread->fsBase = thread->fsBase;
-    childThread->stackStart = thread->stackStart;
-    childThread->stackEnd = thread->stackEnd;
-    childThread->sigMask = thread->sigMask;
-    childThread->context = context;
-
-    auto done = std::make_shared<std::atomic<bool>>(false);
-    {
-      std::lock_guard lock(gVforkChildrenMutex);
-      gVforkChildren[process] = done;
+    auto result = rpcsx::forkHostProcess(info);
+    kdelete(info);
+    if (result.isError()) {
+      return result;
     }
-
-    std::thread([childThread] {
-      childThread->hostTid = rpcsx::host::currentThreadId();
-      childThread->nativeHandle = rpcsx::host::currentThreadHandle();
-      rx::thread::setupSignalStack();
-      rx::thread::setupThisThread();
-      rx::thread::invoke(childThread);
-    }).detach();
-
-    done->wait(false);
   }
 
   thread->tproc->event.emit(orbis::kEvFiltProc, orbis::kNoteFork, childPid);
@@ -1017,30 +972,6 @@ SysResult execve(Thread *thread, ptr<char> fname, ptr<ptr<char>> argv,
       return result;
     }
   }
-
-#ifdef _WIN32
-  if (isVforkChild(thread->tproc)) {
-    // Move the child to a host process of its own (see spawn.hpp).
-    auto info = orbis::knew<rpcsx::SpawnInfo>();
-    info->process = thread->tproc;
-    info->path = path;
-    for (auto &arg : _argv) {
-      info->argv.emplace_back(arg);
-    }
-    for (auto &env : _envv) {
-      info->envv.emplace_back(env);
-    }
-    vfs::exportMounts(info->mounts);
-
-    auto result = rpcsx::spawnGuestProcess(info);
-    orbis::kdelete(info);
-    if (result.isError()) {
-      return result;
-    }
-
-    leaveVforkChild(thread, takeVforkChild(thread->tproc));
-  }
-#endif
 
   vm::reset();
 

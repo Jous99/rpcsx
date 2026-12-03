@@ -129,12 +129,15 @@ void shared_cv::impl_wake(shared_mutex &mutex, int _count) noexcept {
     break;
   }
 #else
+  // Without FUTEX_REQUEUE the woken threads lock the mutex themselves at the
+  // end of impl_wait(). Taking it here as well (lock_forced + unlock while
+  // the caller usually holds it) left a signal in the mutex that no thread
+  // consumed, until its value overflowed.
+  (void)mutex;
   unsigned _old = m_value.load();
   _count = std::min<int>(_count, _old & c_waiter_mask);
   if (_count <= 0)
     return;
-
-  mutex.lock_forced(1);
 
   const int wakeupWaiters = m_value.op([&](unsigned &value) {
     int max_sig = std::min<int>(_count, value & c_waiter_mask);
@@ -151,8 +154,6 @@ void shared_cv::impl_wake(shared_mutex &mutex, int _count) noexcept {
   if (wakeupWaiters > 0) {
     m_value.notify_n(wakeupWaiters);
   }
-
-  mutex.unlock();
 #endif
 }
 } // namespace rx

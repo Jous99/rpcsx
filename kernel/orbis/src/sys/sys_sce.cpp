@@ -572,9 +572,14 @@ orbis::SysResult orbis::sys_osem_wait(Thread *thread, sint id, sint need,
   std::lock_guard lock(sem->mtx);
   bool timedout = false;
   ErrorCode result{};
+  auto cancelCount = sem->cancelCount;
   while (true) {
     if (sem->isDeleted)
       return ErrorCode::ACCES;
+    if (sem->cancelCount != cancelCount) {
+      result = ErrorCode::CANCELED;
+      break;
+    }
     if (sem->value >= need) {
       sem->value -= need;
       break;
@@ -591,7 +596,9 @@ orbis::SysResult orbis::sys_osem_wait(Thread *thread, sint id, sint need,
     }
 
     orbis::scoped_unblock unblock;
+    ++sem->waiters;
     auto waitResult = sem->cond.wait(sem->mtx, ut);
+    --sem->waiters;
 
     if (waitResult == std::errc::interrupted) {
       result = ErrorCode::INTR;
@@ -656,9 +663,34 @@ orbis::SysResult orbis::sys_osem_post(Thread *thread, sint id, sint count) {
 }
 orbis::SysResult orbis::sys_osem_cancel(Thread *thread, sint id, sint set,
                                         ptr<uint> pNumWaitThreads) {
-  ORBIS_LOG_TODO(__FUNCTION__, thread, id, set, pNumWaitThreads);
-  std::abort();
-  return ErrorCode::NOSYS;
+  ORBIS_LOG_NOTICE(__FUNCTION__, thread, id, set, pNumWaitThreads);
+  rx::Ref<Semaphore> sem = thread->tproc->semMap.get(id);
+  if (sem == nullptr) {
+    return ErrorCode::BADF;
+  }
+  if (set > sem->maxValue) {
+    return ErrorCode::INVAL;
+  }
+
+  // Wakes every waiter with ECANCELED; a negative `set` keeps the count.
+  uint waiters;
+  {
+    std::lock_guard lock(sem->mtx);
+    if (sem->isDeleted) {
+      return ErrorCode::ACCES;
+    }
+    waiters = sem->waiters;
+    ++sem->cancelCount;
+    if (set >= 0) {
+      sem->value = set;
+    }
+    sem->cond.notify_all(sem->mtx);
+  }
+
+  if (pNumWaitThreads != nullptr) {
+    ORBIS_RET_ON_ERROR(uwrite(pNumWaitThreads, waiters));
+  }
+  return {};
 }
 orbis::SysResult orbis::sys_namedobj_create(Thread *thread,
                                             ptr<const char[32]> name,

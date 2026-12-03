@@ -65,7 +65,7 @@ orbis::SysResult orbis::sys_fchdir(Thread *thread, sint fd) {
 }
 orbis::SysResult orbis::sys_chdir(Thread *thread, ptr<char> path) {
   ORBIS_LOG_WARNING(__FUNCTION__, path);
-  thread->tproc->cwd = std::filesystem::path(path).lexically_normal().string();
+  thread->tproc->cwd = std::filesystem::path(path).lexically_normal().generic_string();
   return {};
 }
 orbis::SysResult orbis::sys_chroot(Thread *thread, ptr<char> path) {

@@ -1175,6 +1175,45 @@ bool vm::queryProtection(const void *addr, std::uint64_t *startAddress,
   return true;
 }
 
+#ifdef _WIN32
+void vm::forEachMappedRange(
+    const std::function<void(std::uint64_t, std::uint64_t, std::int32_t)> &fn) {
+  std::lock_guard lock(g_mtx);
+
+  // Guest memory is made of views of sections; host memory that happens to
+  // lie in the guest range (see reserveGuestAddressSpace) is not.
+  auto address = kMinAddress;
+  MEMORY_BASIC_INFORMATION info;
+  while (address < kMaxAddress &&
+         VirtualQuery(reinterpret_cast<void *>(address), &info,
+                      sizeof(info)) != 0) {
+    auto regionBegin = reinterpret_cast<std::uint64_t>(info.BaseAddress);
+    auto regionEnd = std::min<std::uint64_t>(regionBegin + info.RegionSize,
+                                             kMaxAddress);
+    address = regionEnd;
+
+    if (info.State != MEM_COMMIT || info.Type != MEM_MAPPED) {
+      continue;
+    }
+
+    // Split by the protection the guest asked for.
+    auto rangeBegin = regionBegin;
+    auto rangeProt = getPageProtectionImpl(rangeBegin) & kMapProtCpuAll;
+    for (auto page = regionBegin + kPageSize; page <= regionEnd;
+         page += kPageSize) {
+      auto prot = page < regionEnd
+                      ? getPageProtectionImpl(page) & kMapProtCpuAll
+                      : ~0u;
+      if (prot != rangeProt) {
+        fn(rangeBegin, page - rangeBegin, static_cast<std::int32_t>(rangeProt));
+        rangeBegin = page;
+        rangeProt = prot;
+      }
+    }
+  }
+}
+#endif
+
 unsigned vm::getPageProtection(std::uint64_t address) {
   if (address < kMinAddress || address >= kMaxAddress) {
     std::println(stderr, "Memory error: getPageProtection out of memory");

@@ -568,13 +568,13 @@ int guestExec(orbis::Thread *mainThread,
 }
 
 #ifdef _WIN32
-orbis::SysResult rpcsx::spawnGuestProcess(SpawnInfo *info) {
+orbis::SysResult rpcsx::forkHostProcess(ForkInfo *info) {
   char address[32];
   std::snprintf(address, sizeof(address), "%llx",
                 static_cast<unsigned long long>(
                     reinterpret_cast<std::uintptr_t>(info)));
 
-  auto hostPid = rpcsx::host::spawnSelf({"--spawn", address});
+  auto hostPid = rpcsx::host::spawnSelf({"--fork", address});
   if (hostPid < 0) {
     return orbis::ErrorCode::AGAIN;
   }
@@ -585,75 +585,137 @@ orbis::SysResult rpcsx::spawnGuestProcess(SpawnInfo *info) {
   // info->state.
   while (true) {
     auto state = info->state.load();
-    if (state == kSpawnStarted) {
+    if (state == kForkStarted) {
       return {};
     }
-    if (state == kSpawnFailed) {
-      return orbis::ErrorCode::NOEXEC;
+    if (state == kForkFailed) {
+      return orbis::ErrorCode::AGAIN;
+    }
+
+    int status = 0;
+    if (rpcsx::host::waitProcess(hostPid, 1 /* WNOHANG */, status) ==
+        hostPid) {
+      std::fprintf(stderr, "rpcsx: fork: host process %lld exited (%d)\n",
+                   static_cast<long long>(hostPid), status >> 8);
+      return orbis::ErrorCode::AGAIN;
     }
 
     static_cast<void>(info->state.wait(state, std::chrono::milliseconds(50)));
   }
 }
 
-int rpcsx::runSpawnedProcess(SpawnInfo *info) {
+int rpcsx::runForkedProcess(ForkInfo *info) {
   if (!orbis::attachAllocator()) {
-    std::fprintf(stderr, "rpcsx: failed to attach to the kernel heap\n");
+    std::fprintf(stderr,
+                 "rpcsx: failed to attach to the kernel heap (error %lu)\n",
+                 GetLastError());
     return 1;
   }
+
+  auto fail = [&](const char *message) {
+    std::fprintf(stderr, "rpcsx: fork: %s\n", message);
+    info->state.store(kForkFailed);
+    info->state.notify_all();
+    return 1;
+  };
 
   auto process = info->process;
   process->hostPid = rpcsx::host::currentProcessId();
 
+  HANDLE parent = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION |
+                                  PROCESS_DUP_HANDLE,
+                              FALSE, static_cast<DWORD>(info->parentHostPid));
+  if (parent == nullptr) {
+    return fail("cannot open the parent process");
+  }
+
+  // The host descriptors first, before this process opens any of its own.
+  for (auto &fd : info->fds) {
+    if (!rpcsx::host::adoptInheritedFd(parent, fd)) {
+      std::fprintf(stderr, "rpcsx: fork: cannot inherit host descriptor %d\n",
+                   fd.fd);
+    }
+  }
+
   rpcsx::host::redirectStandardOutput(
       ("log-" + std::to_string(process->pid) + ".txt").c_str());
 
+  // The copied guest code reads the guest TLS from the parent's slot.
+  if (!rx::thread::claimGuestTlsSlot(info->guestTlsSlot)) {
+    return fail("the guest TLS slot of the parent is taken");
+  }
   rx::thread::initialize();
   vfs::importMounts(info->mounts);
   vm::initialize(process->pid);
 
-  std::string path(info->path);
-  std::vector<std::string> argv(info->argv.begin(), info->argv.end());
-  std::vector<std::string> envv(info->envv.begin(), info->envv.end());
+  // Copy the guest memory of the parent, which waits meanwhile.
+  std::uint64_t copied = 0;
+  for (auto &region : info->regions) {
+    auto address = reinterpret_cast<void *>(region.address);
+    if (vm::map(address, region.size, vm::kMapProtCpuReadWrite,
+                vm::kMapFlagFixed | vm::kMapFlagPrivate |
+                    vm::kMapFlagAnonymous) != address) {
+      std::fprintf(stderr, "rpcsx: fork: cannot map %#llx-%#llx\n",
+                   static_cast<unsigned long long>(region.address),
+                   static_cast<unsigned long long>(region.address +
+                                                   region.size));
+      CloseHandle(parent);
+      return fail("the guest memory layout of the parent is not available");
+    }
 
-  auto name = path.substr(path.rfind('/') + 1);
-  auto thread = orbis::createThread(process, name);
-  thread->hostTid = rpcsx::host::currentThreadId();
-  thread->nativeHandle = rpcsx::host::currentThreadHandle();
-  orbis::g_currentThread = thread;
+    if (region.prot & vm::kMapProtCpuRead) {
+      SIZE_T read = 0;
+      if (!ReadProcessMemory(parent, address, address, region.size, &read) ||
+          read != region.size) {
+        std::fprintf(stderr, "rpcsx: fork: cannot read %#llx-%#llx: %lu\n",
+                     static_cast<unsigned long long>(region.address),
+                     static_cast<unsigned long long>(region.address +
+                                                     region.size),
+                     GetLastError());
+      }
+      copied += region.size;
+    }
 
-  for (auto [id, mod] : process->modulesMap) {
-    process->modulesMap.close(id);
+    vm::protect(address, region.size, region.prot);
   }
-  process->nextTlsSlot = 1;
+  CloseHandle(parent);
 
-  auto executableModule = rx::linker::loadModuleFile(path, thread);
-  if (executableModule == nullptr) {
-    std::fprintf(stderr, "rpcsx: failed to load %s\n", path.c_str());
-    info->state.store(kSpawnFailed);
-    info->state.notify_all();
-    return 1;
+  // The copy has the parent's patched syscalls, but this process has to
+  // recognize them.
+  for (auto [id, module] : process->modulesMap) {
+    for (std::uint32_t i = 0; i < module->segmentCount; ++i) {
+      auto &segment = module->segments[i];
+      if (segment.prot & PF_X) {
+        rx::thread::registerPatchedGuestCode(segment.addr, segment.size);
+      }
+    }
   }
 
-  executableModule->id = process->modulesMap.insert(executableModule);
-  process->processParam = executableModule->processParam;
-  process->processParamSize = executableModule->processParamSize;
-  process->event.emit(orbis::kEvFiltProc, orbis::kNoteExec);
+  auto thread = orbis::createThread(process, info->threadName);
+  thread->fsBase = info->fsBase;
+  thread->stackStart = info->stackStart;
+  thread->stackEnd = info->stackEnd;
+  thread->sigMask = info->sigMask;
+  auto context = rpcsx::host::createContext();
+  *context = info->context;
+  thread->context = context;
 
-  std::printf("rpcsx: guest process %d (%s) started\n",
-              static_cast<int>(process->pid), path.c_str());
+  std::printf("rpcsx: forked guest process %d from host process %llu, "
+              "%llu MiB of guest memory copied\n",
+              static_cast<int>(process->pid),
+              static_cast<unsigned long long>(info->parentHostPid),
+              static_cast<unsigned long long>(copied >> 20));
 
   // The parent frees `info` once it sees this.
-  info->state.store(kSpawnStarted);
+  info->state.store(kForkStarted);
   info->state.notify_all();
 
-  std::thread([&] {
+  std::thread([thread] {
     thread->hostTid = rpcsx::host::currentThreadId();
     thread->nativeHandle = rpcsx::host::currentThreadHandle();
-    orbis::g_currentThread = thread;
     rx::thread::setupSignalStack();
     rx::thread::setupThisThread();
-    guestExec(thread, executableModule, argv, envv);
+    rx::thread::resume(thread);
   }).join();
   std::abort();
 }
@@ -830,8 +892,8 @@ int main(int argc, const char *argv[]) {
 #endif
   applyLogLevelFromEnv();
 #ifdef _WIN32
-  if (argc == 3 && argv[1] == std::string_view("--spawn")) {
-    return rpcsx::runSpawnedProcess(reinterpret_cast<rpcsx::SpawnInfo *>(
+  if (argc == 3 && argv[1] == std::string_view("--fork")) {
+    return rpcsx::runForkedProcess(reinterpret_cast<rpcsx::ForkInfo *>(
         std::strtoull(argv[2], nullptr, 16)));
   }
 #endif

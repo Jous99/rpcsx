@@ -61,7 +61,7 @@ mini-syscore.elf ─► SceSysCore ─► SceShellCore ─► ShellUI (NPXS20001
 | Host | Status |
 |---|---|
 | Linux x86-64 | ✅ Supported. Boots the system software. |
-| Windows x86-64 (native) | 🚧 Port in progress: `rpcsx.exe` runs the first guest process (mini-syscore) up to the point where it spawns SysCore. See the [roadmap](#windows-port-roadmap). |
+| Windows x86-64 (native) | 🚧 Port in progress: `rpcsx.exe` boots mini-syscore → SysCore → ShellCore, each guest process in its own host process, without video output yet. See the [roadmap](#windows-port-roadmap). |
 | Windows through WSL2 | ⚠️ Runs the Linux build with software rendering only. |
 | macOS | ❌ Not planned for now. |
 
@@ -343,16 +343,15 @@ implementation:
 |---|---|---|---|
 | Guest thread CPU context | `ucontext_t` | `CONTEXT` | ✅ |
 | Host memory (`rx::mem`) | `mmap` / `mprotect` | `VirtualAlloc` / `VirtualProtect` | ✅ Private memory |
-| Wait/wake on an address (`rx::shared_atomic32`) | `futex` | `WaitOnAddress` | ⚠️ Same process only |
+| Wait/wake on an address (`rx::shared_atomic32`) | `futex` | `WaitOnAddress`; in the shared kernel heap, short polls instead | ✅ |
 | Catching guest syscalls | Syscall User Dispatch (`prctl` + `SIGSYS`) | `syscall` rewritten into `ud2` when a module is loaded; the exception handler moves the thread to the host stack, which runs the syscall and returns with `RtlRestoreContext` | ✅ |
 | Guest TLS (`fs` base) | `wrfsbase` | `mov reg, fs:[0]` rewritten into a read of a TEB TLS slot; other `fs:[disp]` reads jump to stubs placed after the module | ✅ |
 | Faults and guest signals | `sigaction`, `SIGSEGV`, `SIGUSR1` | Vectored exception handlers; `SuspendThread` + `SetThreadContext` to suspend threads and deliver guest signals | ⚠️ Untested; a thread waiting inside the host is only interrupted once the wait ends |
-| Guest memory at fixed addresses | 1 TB `memfd` mapped with `MAP_FIXED` | Paging-file sections mapped over placeholders (`VirtualAlloc2`, `MapViewOfFile3`); the guest range is reserved from the entry point | ✅ One process; ❌ shared between processes |
-| Kernel heap shared between processes | `MAP_SHARED` heap inherited through `fork` | Named section mapped at the same address in every process | ❌ |
-| Guest processes | `fork()` | `CreateProcess` of `rpcsx.exe` plus state handoff | ❌ Returns `ENOSYS` |
-| Cross-process wait/wake | `futex` on shared memory | Shared-memory wait queues with named events | ❌ |
+| Guest memory at fixed addresses | 1 TB `memfd` mapped with `MAP_FIXED` | Paging-file sections mapped over placeholders (`VirtualAlloc2`, `MapViewOfFile3`); the guest range is reserved from the entry point | ✅ |
+| Kernel heap shared between processes | `MAP_SHARED` heap inherited through `fork` | Named paging-file section mapped at the same address in every process, committed on first access | ✅ |
+| Guest processes | `fork()` | `rpcsx.exe --fork`: the new process attaches to the kernel heap, copies the guest memory of its parent, duplicates its host handles and goes on from the parent's syscall | ✅ |
 | Host files (`/dev`, VFS) | POSIX `open` / `read` / `getdents` | Win32 file API | ✅ |
-| Local sockets | `AF_UNIX` | `AF_UNIX` in Winsock | ❌ Returns `ENOSYS` |
+| Local sockets | `AF_UNIX` | `AF_UNIX` in Winsock; `socketpair` through a temporary listening socket | ✅ |
 | Unwinding through guest code | `__register_frame` | `RtlAddFunctionTable` | ❌ |
 | Audio | ALSA | WASAPI | ⚠️ Silent output device |
 | Window and input | GLFW (X11/Wayland) | GLFW (Win32) | ✅ GLFW is cross-platform |
@@ -364,8 +363,12 @@ Milestones:
 2. ✅ **Runs one process:** syscall and TLS rewriting, guest threads, faults
    and memory. mini-syscore mounts the filesystems and enters normal mode,
    then stops because it cannot spawn SysCore.
-3. **Boots the system software:** processes, shared kernel heap,
-   cross-process waits, files and audio.
+3. 🚧 **Boots the system software:** ✅ guest processes, shared kernel heap,
+   cross-process waits and local sockets: SysCore starts SceSysAvControl,
+   orbis_audiod, GnmCompositor and SceShellCore. ShellCore does not launch
+   ShellUI yet.
+4. **Video output:** the GPU process (until then the display device works
+   without one and drops GPU work).
 
 ## Changes in this fork
 

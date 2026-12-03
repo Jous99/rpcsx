@@ -29,6 +29,7 @@ inline const char *sessionId() {
 // kernel heap does.
 inline void *sharedBegin = nullptr;
 inline std::size_t sharedSize = 0;
+inline HANDLE sharedSection = nullptr;
 } // namespace detail
 
 // The memory is a view of a named paging-file section, so every host process
@@ -48,17 +49,19 @@ inline bool mapSharedFixed(void *address, std::size_t size) {
   if (section == nullptr) {
     return false;
   }
-
-  // The view keeps the section alive.
   void *view = MapViewOfFileEx(section, FILE_MAP_ALL_ACCESS, 0, 0, size,
                                address);
-  CloseHandle(section);
   if (view != address) {
     if (view != nullptr) {
       UnmapViewOfFile(view);
     }
+    CloseHandle(section);
     return false;
   }
+
+  // The handle stays open: a view keeps the section alive, but its name goes
+  // away with the last handle, and the other processes open it by name.
+  detail::sharedSection = section;
 
   detail::sharedBegin = address;
   detail::sharedSize = size;
@@ -90,6 +93,8 @@ inline bool unmapShared(void *address, std::size_t) {
   if (address == detail::sharedBegin) {
     detail::sharedBegin = nullptr;
     detail::sharedSize = 0;
+    CloseHandle(detail::sharedSection);
+    detail::sharedSection = nullptr;
   }
   return UnmapViewOfFile(address) != FALSE;
 }

@@ -706,6 +706,22 @@ bool rx::mem::unmap(void *address, std::size_t size) {
       // The range stays reserved, as a placeholder.
       return makePlaceholder(begin, begin + size);
     }
+
+    // A range across managed ranges and memory between them that belongs
+    // to the host (as the whole guest range does): only the managed parts
+    // are emptied.
+    if (overlapsManaged(begin, begin + size)) {
+      bool ok = true;
+      auto ranges = gManagedRanges;
+      for (auto [rangeBegin, rangeEnd] : ranges) {
+        auto from = std::max(begin, rangeBegin);
+        auto to = std::min(begin + size, rangeEnd);
+        if (from < to && !makePlaceholder(from, to)) {
+          ok = false;
+        }
+      }
+      return ok;
+    }
   }
 
   MEMORY_BASIC_INFORMATION info{};

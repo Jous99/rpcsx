@@ -21,6 +21,10 @@ struct Semaphore final {
   std::atomic<unsigned> references{0};
   std::atomic<sint> value;
   const sint maxValue;
+  // Threads in sys_osem_wait, and how many times sys_osem_cancel ran: a
+  // waiter that sees it change returns ECANCELED.
+  std::uint32_t waiters = 0;
+  std::uint32_t cancelCount = 0;
   rx::shared_mutex mtx;
   rx::shared_cv cond;
 

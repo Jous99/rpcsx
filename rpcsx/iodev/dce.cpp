@@ -279,7 +279,13 @@ static orbis::ErrorCode dce_ioctl(orbis::File *file, std::uint64_t request,
   auto device = static_cast<DceDevice *>(file->device.get());
 
   auto gpu = amdgpu::DeviceCtl{orbis::g_context->gpuDevice};
+#ifdef _WIN32
+  // Without a GPU process (see createGpu) flips go nowhere.
+  static amdgpu::DeviceContext headlessContext;
+  auto &gpuCtx = gpu ? gpu.getContext() : headlessContext;
+#else
   auto &gpuCtx = gpu.getContext();
+#endif
 
   // std::this_thread::sleep_for(std::chrono::seconds(5));
 
@@ -632,18 +638,28 @@ static const orbis::FileOps ops = {
     .mmap = dce_mmap,
 };
 
-static void createGpu() {
+// Returns false when the host has no GPU process.
+static bool createGpu() {
   {
     std::lock_guard lock(orbis::g_context->gpuDeviceMtx);
     if (orbis::g_context->gpuDevice != nullptr) {
-      return;
+      return true;
     }
 
     rx::createGpuDevice();
+
+#ifdef _WIN32
+    // TODO(windows-port): the GPU process (milestone 3 of the Windows port,
+    // see README.md). Until then guest processes go on without video out.
+    if (orbis::g_context->gpuDevice == nullptr) {
+      return false;
+    }
+#endif
   }
 
   while (orbis::g_context->gpuDevice == nullptr) {
   }
+  return true;
 }
 
 orbis::ErrorCode DceDevice::open(rx::Ref<orbis::File> *file, const char *path,
@@ -659,7 +675,11 @@ orbis::ErrorCode DceDevice::open(rx::Ref<orbis::File> *file, const char *path,
 
 void DceDevice::initializeProcess(orbis::Process *process) {
   if (process->vmId == -1) {
-    createGpu();
+    if (!createGpu()) {
+      // The ioctls still index the per-process GPU state by vmId.
+      process->vmId = allocateVmId();
+      return;
+    }
     auto vmId = allocateVmId();
 
     std::lock_guard lock(orbis::g_context->gpuDeviceMtx);

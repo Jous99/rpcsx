@@ -31,6 +31,10 @@ rx::Ref<rx::RcBase> DeviceCtl::getOpaque() { return mDevice; }
 
 void DeviceCtl::submitGfxCommand(int gfxPipe, int vmId,
                                  std::span<const std::uint32_t> command) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   auto op = rx::getBits(command[0], 15, 8);
   auto type = rx::getBits(command[0], 31, 30);
   auto len = rx::getBits(command[0], 29, 16) + 2;
@@ -54,11 +58,19 @@ void DeviceCtl::submitGfxCommand(int gfxPipe, int vmId,
 }
 
 void DeviceCtl::submitSwitchBuffer(int gfxPipe) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitGfxCommand(gfxPipe, createPm4Packet(gnm::IT_SWITCH_BUFFER, 0));
 }
 
 orbis::ErrorCode DeviceCtl::submitWriteEop(int gfxPipe, std::uint32_t waitMode,
                                            std::uint64_t eopValue) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return {};
+  }
   std::uint64_t address = 0;
   std::uint32_t eventType = 0;
   // FIXME: event type currently not used
@@ -83,6 +95,10 @@ orbis::ErrorCode DeviceCtl::submitFlipOnEop(int gfxPipe, std::uint32_t pid,
                                             int bufferIndex,
                                             std::uint64_t flipArg,
                                             std::uint64_t eopValue) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return {};
+  }
   int index;
   auto &pipe = mDevice->graphicsPipes[gfxPipe];
   {
@@ -105,6 +121,10 @@ orbis::ErrorCode DeviceCtl::submitFlipOnEop(int gfxPipe, std::uint32_t pid,
 }
 void DeviceCtl::submitFlip(std::uint32_t pid, int bufferIndex,
                            std::uint64_t flipArg) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitCommand(mDevice->commandPipe.ring,
                          createPm4Packet(IT_FLIP, bufferIndex,
                                          flipArg & 0xffff'ffff, flipArg >> 32,
@@ -114,6 +134,10 @@ void DeviceCtl::submitFlip(std::uint32_t pid, int bufferIndex,
 void DeviceCtl::submitMapMemory(std::uint32_t pid, std::uint64_t address,
                                 std::uint64_t size, int memoryType,
                                 int dmemIndex, int prot, std::int64_t offset) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitCommand(
       mDevice->commandPipe.ring,
       createPm4Packet(IT_MAP_MEMORY, pid, address & 0xffff'ffff, address >> 32,
@@ -122,6 +146,10 @@ void DeviceCtl::submitMapMemory(std::uint32_t pid, std::uint64_t address,
 }
 void DeviceCtl::submitUnmapMemory(std::uint32_t pid, std::uint64_t address,
                                   std::uint64_t size) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitCommand(mDevice->commandPipe.ring,
                          createPm4Packet(IT_UNMAP_MEMORY, pid,
                                          address & 0xffff'ffff, address >> 32,
@@ -129,17 +157,29 @@ void DeviceCtl::submitUnmapMemory(std::uint32_t pid, std::uint64_t address,
 }
 
 void DeviceCtl::submitMapProcess(std::uint32_t pid, int vmId) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitCommand(mDevice->commandPipe.ring,
                          createPm4Packet(gnm::IT_MAP_PROCESS, pid, vmId));
 }
 
 void DeviceCtl::submitUnmapProcess(std::uint32_t pid) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitCommand(mDevice->commandPipe.ring,
                          createPm4Packet(IT_UNMAP_PROCESS, pid));
 }
 
 void DeviceCtl::submitProtectMemory(std::uint32_t pid, std::uint64_t address,
                                     std::uint64_t size, int prot) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   mDevice->submitCommand(mDevice->commandPipe.ring,
                          createPm4Packet(IT_PROTECT_MEMORY, pid,
                                          address & 0xffff'ffff, address >> 32,
@@ -151,6 +191,10 @@ void DeviceCtl::submitProtectMemory(std::uint32_t pid, std::uint64_t address,
 // it corrupted the map. Registration therefore goes through the command ring
 // like every other process-state change.
 void DeviceCtl::registerBuffer(std::uint32_t pid, Buffer buffer) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   if (buffer.attrId >= 10 || buffer.index >= 10) {
     rx::die("out of buffers {}, {}", buffer.attrId, buffer.index);
   }
@@ -165,6 +209,10 @@ void DeviceCtl::registerBuffer(std::uint32_t pid, Buffer buffer) {
 
 void DeviceCtl::registerBufferAttribute(std::uint32_t pid,
                                         BufferAttribute attr) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   if (attr.attrId >= 10) {
     rx::die("out of buffer attributes {}", attr.attrId);
   }
@@ -184,6 +232,10 @@ void DeviceCtl::mapComputeQueue(int vmId, std::uint32_t meId,
                                 orbis::uint64_t readPtrAddress,
                                 orbis::uint64_t doorbell,
                                 orbis::uint64_t ringSize) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   if (meId != 1 && meId != 2) {
     rx::die("unexpected ME {}", meId);
   }
@@ -221,6 +273,10 @@ void DeviceCtl::mapComputeQueue(int vmId, std::uint32_t meId,
 void DeviceCtl::submitComputeQueue(std::uint32_t meId, std::uint32_t pipeId,
                                    std::uint32_t queueId,
                                    std::uint64_t offset) {
+  if (!mDevice) {
+    // No GPU process (not ported to Windows yet): the work is dropped.
+    return;
+  }
   if (meId != 1 && meId != 2) {
     rx::die("unexpected ME {}", meId);
   }

@@ -407,6 +407,11 @@ inline bool redirectStandardOutput(const char *path) {
   _dup2(fd, 1);
   _dup2(fd, 2);
   _close(fd);
+
+  // Windows has no line buffering, and processes are often ended with
+  // TerminateProcess, which drops what is buffered: the log would lose its
+  // last lines, the ones that tell what happened.
+  std::setvbuf(stdout, nullptr, _IONBF, 0);
   return true;
 }
 
@@ -620,6 +625,75 @@ inline bool unmapFile(void *address, std::size_t size) {
   if (!rx::mem::unmap(address, size)) {
     detail::setErrnoFromLastError();
     return false;
+  }
+  return true;
+}
+// A descriptor of this process for a forked host process (rpcsx/spawn.hpp):
+// on Linux fork() copies the descriptor table, here the child duplicates the
+// handles of its parent into the same descriptor numbers.
+struct InheritedFd {
+  int fd;
+  std::uint64_t handle; // in the parent process
+  std::uint64_t size;   // of a shared memory object
+};
+
+template <typename Fn> void forEachInheritableFd(Fn &&fn) {
+  // The standard streams of a forked process are its own.
+  // Most numbers are not open: no report for them from the process-wide
+  // invalid parameter handler.
+  auto previous = _set_thread_local_invalid_parameter_handler(
+      [](const wchar_t *, const wchar_t *, const wchar_t *, unsigned,
+         uintptr_t) {});
+  constexpr int kMaxCrtFds = 8192;
+  for (int fd = 3; fd < kMaxCrtFds; ++fd) {
+    auto handle = _get_osfhandle(fd);
+    if (handle != -1 && handle != -2) {
+      fn(InheritedFd{fd, static_cast<std::uint64_t>(handle), 0});
+    }
+  }
+  _set_thread_local_invalid_parameter_handler(previous);
+
+  std::lock_guard lock(detail::sharedMemoryMutex);
+  for (auto &[fd, memory] : detail::sharedMemories) {
+    fn(InheritedFd{
+        fd, reinterpret_cast<std::uint64_t>(memory.section), memory.size});
+  }
+}
+
+// `parentProcess` needs PROCESS_DUP_HANDLE access. Call before this process
+// opens descriptors of its own, which could take the numbers.
+inline bool adoptInheritedFd(void *parentProcess, const InheritedFd &entry) {
+  HANDLE handle = nullptr;
+  if (entry.handle != 0 &&
+      !DuplicateHandle(static_cast<HANDLE>(parentProcess),
+                       reinterpret_cast<HANDLE>(entry.handle),
+                       GetCurrentProcess(), &handle, 0, FALSE,
+                       DUPLICATE_SAME_ACCESS)) {
+    detail::setErrnoFromLastError();
+    return false;
+  }
+
+  if (entry.fd >= detail::kSharedMemoryFdBase) {
+    std::lock_guard lock(detail::sharedMemoryMutex);
+    detail::sharedMemories[entry.fd] = {handle, entry.size};
+    detail::nextSharedMemoryFd =
+        std::max(detail::nextSharedMemoryFd, entry.fd + 1);
+    return true;
+  }
+
+  int fd = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_BINARY);
+  if (fd < 0) {
+    CloseHandle(handle);
+    errno = EMFILE;
+    return false;
+  }
+  if (fd != entry.fd) {
+    // _dup2 duplicates the handle again.
+    int result = _dup2(fd, entry.fd);
+    _close(fd);
+    if (result != 0) {
+      return false;
+    }
   }
   return true;
 }

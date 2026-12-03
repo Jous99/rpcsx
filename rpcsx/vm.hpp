@@ -1,6 +1,7 @@
 #pragma once
 #include "orbis/IoDevice.hpp"
 #include <cstdint>
+#include <functional>
 #include <string>
 
 namespace vm {
@@ -81,4 +82,11 @@ bool virtualQuery(const void *addr, std::int32_t flags, VirtualQueryInfo *info);
 bool queryProtection(const void *addr, std::uint64_t *startAddress,
                      std::uint64_t *endAddress, std::int32_t *prot);
 unsigned getPageProtection(std::uint64_t address);
+
+#ifdef _WIN32
+// Calls `fn(address, size, prot)` for each range of mapped guest memory with
+// the same CPU protection (kMapProtCpu*), for a fork (see spawn.hpp).
+void forEachMappedRange(
+    const std::function<void(std::uint64_t, std::uint64_t, std::int32_t)> &fn);
+#endif
 } // namespace vm
