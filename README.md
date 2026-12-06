@@ -1,7 +1,7 @@
-# RPCSX — PS4 System Software Fork
+# RPCSX — PS4/5 System Software Fork
 
 An experimental fork of [RPCSX](https://github.com/RPCSX/rpcsx) focused on
-booting the **PlayStation 4 system software**, from `mini-syscore.elf` up to
+booting the **PlayStation 4/5 system software**, from `mini-syscore.elf` up to
 the system UI (ShellCore / ShellUI), as a stepping stone towards emulating the
 PS5 system software, which shares most of the same kernel and userland
 architecture.
