@@ -170,6 +170,22 @@ static bool isCrossProcess(const void *address) {
          value < gCrossProcessEnd.load(std::memory_order::relaxed);
 }
 
+static BOOL waitOnAddress(void *address, std::uint32_t *oldValue,
+                          DWORD timeoutMs) {
+  auto slot = rx::g_waitAddressSlot;
+  if (slot != nullptr) {
+    slot->store(address);
+  }
+  BOOL result = WaitOnAddress(address, oldValue, sizeof(std::uint32_t),
+                              timeoutMs);
+  DWORD error = GetLastError();
+  if (slot != nullptr) {
+    slot->store(nullptr);
+  }
+  SetLastError(error);
+  return result;
+}
+
 std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
                                      std::chrono::microseconds usec_timeout) {
   bool useTimeout = usec_timeout != std::chrono::microseconds::max();
@@ -207,8 +223,7 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
         }
       }
 
-      result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t),
-                             kCrossProcessPollMs);
+      result = waitOnAddress(this, &oldValue, kCrossProcessPollMs);
       error = result ? ERROR_SUCCESS : GetLastError();
       if (result || error != ERROR_TIMEOUT) {
         break;
@@ -224,7 +239,7 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
       }
     }
   } else {
-    result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t), timeoutMs);
+    result = waitOnAddress(this, &oldValue, timeoutMs);
     error = result ? ERROR_SUCCESS : GetLastError();
   }
 

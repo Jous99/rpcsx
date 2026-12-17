@@ -581,13 +581,36 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
           pkt->size = inputFrameSize;
 
           if (instance.codec == AJM_CODEC_At9) {
+            // Before decoding: a frame decoded but not output advanced the
+            // decoder, then the guest gave it again and it failed.
+            if (outputBufferSize > runJob.totalOutputSize - outputWritten) {
+              result->result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+              break;
+            }
+
             orbis::int32_t bytesUsed = 0;
             instance.outputBuffer.resize(outputBufferSize);
-            int err =
-                Atrac9Decode(instance.at9.handle,
-                             instance.inputBuffer.data() + totalDecodedBytes,
-                             instance.outputBuffer.data(),
-                             instance.at9.outputFormat, &bytesUsed);
+            auto decode = [&] {
+              return Atrac9Decode(
+                  instance.at9.handle,
+                  instance.inputBuffer.data() + totalDecodedBytes,
+                  instance.outputBuffer.data(), instance.at9.outputFormat,
+                  &bytesUsed);
+            };
+            int err = decode();
+            if (err != ERR_SUCCESS && instance.at9.superFrameDataIdx != 0) {
+              // The guest moved on to the next superframe before the decoder
+              // saw all frames of this one (ShellUI's background music):
+              // restart the decoder there instead of failing the job, which
+              // ShellUI does not survive.
+              static bool reported = false;
+              if (!std::exchange(reported, true)) {
+                ORBIS_LOG_WARNING("AT9: restarting at a superframe", err,
+                                  instance.at9.superFrameDataIdx);
+              }
+              resetAt9(&instance);
+              err = decode();
+            }
             if (err != ERR_SUCCESS) {
               rx::hexdump(
                   std::span(instance.inputBuffer).subspan(totalDecodedBytes));

@@ -881,6 +881,19 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
       }
     }
   }
+  if (hostFd < 0 && std::string_view(path).starts_with("system/common/font") &&
+      (std::string_view(path).ends_with(".otf") ||
+       std::string_view(path).ends_with(".ttf"))) {
+    // Firmware dumps often lack some language fonts (the Korean
+    // SCEPS4Yoongd-*), and ShellUI crashes when one is missing: use the base
+    // font, which draws Latin text.
+    auto fallback = hostPath + "/system/common/font/SST-Roman.otf";
+    hostFd = rpcsx::host::openFile(fallback.c_str(), realFlags, 0777);
+    if (hostFd >= 0) {
+      ORBIS_LOG_WARNING("missing font, using SST-Roman.otf", path);
+      openPath = fallback;
+    }
+  }
   if (hostFd < 0) {
     ORBIS_LOG_ERROR("host_open failed", path, realPath.c_str(), error);
     return error;

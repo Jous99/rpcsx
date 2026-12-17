@@ -1549,7 +1549,9 @@ orbis::SysResult orbis::sys_thr_suspend_ucontext(Thread *thread, lwpid_t tid) {
 
   while ((prevValue & kThreadSuspendFlag) == 0) {
     t->suspend();
-    t->suspendFlags.wait(prevValue);
+    // Ask again every 10 ms: a suspend request that found the thread in host
+    // code can be queued or dropped, and Mono's GC then waited forever.
+    t->suspendFlags.wait(prevValue, std::chrono::milliseconds(10));
     prevValue = t->suspendFlags.load(std::memory_order::relaxed);
   }
 

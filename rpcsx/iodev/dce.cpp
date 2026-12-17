@@ -533,7 +533,8 @@ static orbis::ErrorCode dce_ioctl(orbis::File *file, std::uint64_t request,
   if (request == 0xc0308207) { // SCE_SYS_DCE_IOCTL_REGISTER_BUFFER_ATTRIBUTE
     auto args = reinterpret_cast<RegisterBufferAttributeArgs *>(argp);
 
-    ORBIS_LOG_ERROR("dce: RegisterBufferAttributes", args->canary, args->attrid,
+    ORBIS_LOG_ERROR("dce: RegisterBufferAttributes", args->canary,
+                    static_cast<int>(args->attrid),
                     args->submit, args->unk3, args->pixelFormat,
                     args->tilingMode, args->pitch, args->width, args->height,
                     args->unk4_zero, args->unk5_zero, args->options,

@@ -676,6 +676,9 @@ void Device::registerBufferAttribute(std::uint32_t pid,
     rx::die("out of buffer attributes {}", attr.attrId);
   }
 
+  std::println(stderr, "buffer attribute {} of pid {}: {}x{} pitch {} format {:#x} tiling {}",
+               attr.attrId, pid, attr.width, attr.height, attr.pitch,
+               attr.pixelFormat, attr.tilingMode);
   processInfo[pid].bufferAttributes[attr.attrId] = attr;
 }
 
@@ -1086,10 +1089,14 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
   {
     // Debug aid: show that frames reach the host window at all.
     static std::uint64_t flipCalls = 0;
+    static auto start = std::chrono::steady_clock::now();
     ++flipCalls;
-    if (flipCalls <= 5 || flipCalls % 300 == 0) {
-      std::println(stderr, "flip #{}: pid {} buffer {} presented {}", flipCalls,
-                   pid, bufferIndex, flipComplete);
+    if (flipCalls <= 5 || flipCalls % 60 == 0) {
+      std::println(stderr, "flip #{}: pid {} buffer {} presented {} at {}s",
+                   flipCalls, pid, bufferIndex, flipComplete,
+                   std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::steady_clock::now() - start)
+                       .count());
     }
   }
 

@@ -127,7 +127,6 @@ struct HostState {
   // Each entry point copies what it needs before anything can overwrite it.
   rpcsx::host::NativeContext savedContext;
   int savedSignal = 0;
-  bool savedUnblocked = false;
   std::uint64_t savedFaultAddress = 0;
 
   // Interrupts (guest signals, suspension) that could not be delivered yet.
@@ -142,10 +141,8 @@ struct HostState {
   // host code are retried until it gets there.
   std::atomic<bool> returningToGuest = false;
 
-  // interruptEntry is restoring the host code it interrupted: interrupts are
-  // queued until that code blocks or unblocks again. Interrupting the restore
-  // itself resumed it at a stale point.
-  std::atomic<bool> restoring = false;
+  // The address the thread waits on in rx::shared_atomic32, if any.
+  std::atomic<const void *> waitAddress = nullptr;
 
   // Serializes interrupters.
   std::mutex interruptMutex;
@@ -165,6 +162,7 @@ HostState *currentHostState() {
       gHostStates[state->threadId] = state;
     }
     tHostState = state;
+    rx::g_waitAddressSlot = &state->waitAddress;
   }
   return tHostState;
 }
@@ -188,17 +186,8 @@ void redirect(CONTEXT &cpu, void (*entry)(HostState *), HostState *state,
 
 [[noreturn]] void restoreContext(CONTEXT &cpu) {
   cpu.ContextFlags = kGuestContextFlags;
-  // An interrupt can land while the thread is inside NtContinue; once handled
-  // it resumes right after that syscall, so RtlRestoreContext returns. `cpu`
-  // is intact (interrupts run below this frame): just restore again.
-  // NtContinue, not RtlRestoreContext: that one is declared noreturn, so a
-  // return from it ran into an int3.
-  using NtContinueFn = LONG(NTAPI *)(CONTEXT *, BOOLEAN);
-  static const auto ntContinue = reinterpret_cast<NtContinueFn>(
-      GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtContinue"));
-  while (true) {
-    ntContinue(&cpu, FALSE);
-  }
+  RtlRestoreContext(&cpu, nullptr);
+  fatal("RtlRestoreContext returned");
 }
 
 // What SIGUSR1 does on Linux (handleSigUser): guestSignal -1 suspends the
@@ -401,31 +390,14 @@ void drainPending(HostState *state, orbis::Thread *thread,
 }
 
 // An interrupter moved the thread here (see interruptThreadHook).
-[[noreturn]] void interruptEntry(HostState *) {
-  // Not the argument: a thread redirected inside a host syscall returns with
-  // sysret, which loads rcx with rip, so rcx held interruptEntry itself and
-  // ShellUI crashed here on thr_suspend_ucontext.
-  auto state = currentHostState();
+[[noreturn]] void interruptEntry(HostState *state) {
   rpcsx::host::NativeContext context;
   context.cpu = state->savedContext.cpu;
   int value = state->savedSignal;
-  bool inGuestCode = context.cpu.Rip < orbis::kMaxAddress;
-  bool wasUnblocked = state->savedUnblocked;
 
   auto thread = orbis::g_currentThread;
-  handleInterrupt(thread, value, inGuestCode ? &context : nullptr);
-
-  if (inGuestCode) {
-    returnToGuest(state, thread, context);
-  }
-
-  // Back to the unblocked host code that was interrupted.
-  state->restoring.store(true);
-  state->unblocked.store(wasUnblocked);
-  if (wasUnblocked) {
-    drainPending(state, thread, nullptr, false);
-  }
-  restoreContext(context.cpu);
+  handleInterrupt(thread, value, &context);
+  returnToGuest(state, thread, context);
 }
 
 bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
@@ -454,23 +426,18 @@ bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
     }
 
     bool inGuestCode = cpu.Rip < orbis::kMaxAddress;
-    bool onHostStack = cpu.Rsp >= orbis::kMaxAddress;
 
-    if (inGuestCode || (onHostStack && state->unblocked.load() &&
-                        !state->restoring.load())) {
+    // Host code is never redirected: it may be inside ntdll holding a lock
+    // (WaitOnAddress buckets, the heap), and a thread blocked in the kernel
+    // would only run the new context once its wait ends. Its interrupts are
+    // queued below instead.
+    if (inGuestCode) {
       state->returningToGuest.store(false);
       state->savedContext.cpu = cpu;
       state->savedSignal = value;
-      // Closed here, not in interruptEntry: until it ran, a second interrupt
-      // could redirect it again and overwrite savedContext mid-copy.
-      state->savedUnblocked = state->unblocked.exchange(false);
-      redirect(cpu, interruptEntry, state,
-               inGuestCode ? state->hostStackTop : cpu.Rsp - 512);
+      redirect(cpu, interruptEntry, state, state->hostStackTop);
       cpu.ContextFlags = kGuestContextFlags;
       bool ok = SetThreadContext(handle, &cpu);
-      if (!ok) {
-        state->unblocked.store(state->savedUnblocked);
-      }
       ResumeThread(handle);
       if (!ok) {
         errno = EFAULT;
@@ -488,13 +455,28 @@ bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
 
     bool queued = false;
     {
-      std::lock_guard lock(state->mutex);
+      // The suspended thread may hold this lock (drainPending): never block
+      // on it while the thread cannot run.
+      std::unique_lock lock(state->mutex, std::try_to_lock);
+      if (!lock.owns_lock()) {
+        ResumeThread(handle);
+        SwitchToThread();
+        continue;
+      }
       if (state->pendingCount < std::size(state->pending)) {
         state->pending[state->pendingCount++] = value;
         queued = true;
       }
     }
     ResumeThread(handle);
+    if (queued) {
+      // Wake its wait: the wait loop blocks and unblocks again, which runs
+      // the queued interrupts (unblockInterrupts -> drainPending). Waiters
+      // take spurious wakes; an alert instead corrupted WaitOnAddress.
+      if (auto address = state->waitAddress.load()) {
+        WakeByAddressAll(const_cast<void *>(address));
+      }
+    }
     if (!queued) {
       errno = EAGAIN;
     }
@@ -716,12 +698,10 @@ bool rx::thread::catchGuestSyscalls() {
 void rx::thread::blockInterrupts() {
   auto state = currentHostState();
   state->unblocked.store(false);
-  state->restoring.store(false);
 }
 
 void rx::thread::unblockInterrupts() {
   auto state = currentHostState();
-  state->restoring.store(false);
   state->unblocked.store(true);
   if (orbis::g_currentThread != nullptr) {
     drainPending(state, orbis::g_currentThread, nullptr, false);

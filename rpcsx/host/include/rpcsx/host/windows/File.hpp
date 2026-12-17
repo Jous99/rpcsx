@@ -684,9 +684,13 @@ inline void *mapFileFixed(void *address, std::size_t size, int prot,
     return address;
   }
 
+  // Only whole pages of the file can be views: a view of a section must not
+  // pass its end, and the section of a file is as long as the file. The last
+  // partial page is a copy.
+  // shortcut: writes to that last page of a shared mapping do not reach the
+  // file; make the section longer (extending a writable file) if that matters.
   auto page = rx::mem::pageSize;
-  std::size_t fileLength =
-      std::min<std::uint64_t>(size, (available + page - 1) / page * page);
+  std::size_t fileLength = std::min<std::uint64_t>(size, available / page * page);
 
   if (fileLength != 0) {
     auto section =
@@ -711,11 +715,21 @@ inline void *mapFileFixed(void *address, std::size_t size, int prot,
 
   // Past the end of the file Linux raises SIGBUS; here the pages read as
   // zeros.
-  if (fileLength < size &&
-      rx::mem::map(static_cast<char *>(address) + fileLength,
-                   size - fileLength, prot, 0) == rx::mem::kMapFailed) {
-    setErrnoFromLastError();
-    return nullptr;
+  if (fileLength < size) {
+    auto tail = static_cast<char *>(address) + fileLength;
+    if (rx::mem::map(tail, size - fileLength,
+                     rx::mem::kProtRead | rx::mem::kProtWrite,
+                     0) == rx::mem::kMapFailed) {
+      setErrnoFromLastError();
+      return nullptr;
+    }
+    auto toRead = std::min<std::uint64_t>(size, available) - fileLength;
+    if (toRead != 0 &&
+        readFile(hostFd, tail, toRead,
+                 static_cast<std::int64_t>(offset + fileLength)) < 0) {
+      return nullptr;
+    }
+    rx::mem::protect(tail, size - fileLength, prot);
   }
 
   return address;
