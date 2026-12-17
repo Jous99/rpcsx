@@ -95,6 +95,7 @@ inline constexpr int kSharedMemoryFdBase = 0x40000000;
 struct SharedMemory {
   HANDLE section = nullptr;
   std::uint64_t size = 0;
+  std::string name; // of the section, empty for an unnamed one
 };
 
 inline std::mutex sharedMemoryMutex;
@@ -117,11 +118,67 @@ inline bool findSharedMemory(int hostFd, SharedMemory &result) {
 
 // Pages are committed when they are first mapped, so a huge object only
 // costs the memory that is used.
-inline HANDLE createSection(std::uint64_t size) {
-  return CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+inline HANDLE createSection(std::uint64_t size, const char *name = nullptr) {
+  return CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr,
                             PAGE_EXECUTE_READWRITE | SEC_RESERVE,
                             static_cast<DWORD>(size >> 32),
-                            static_cast<DWORD>(size), nullptr);
+                            static_cast<DWORD>(size), name);
+}
+
+// On Linux a shared memory object is a file in a tmpfs directory, which
+// other host processes (the GPU process) open by its path. Here it is a
+// section named after the path.
+inline std::string sharedMemoryName(const char *path) {
+  std::uint64_t hash = 14695981039346656037ull; // FNV-1a
+  for (auto p = path; *p != 0; ++p) {
+    char c = *p == '\\' ? '/' : *p;
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+    hash ^= static_cast<unsigned char>(c);
+    hash *= 1099511628211ull;
+  }
+
+  char name[64];
+  std::snprintf(name, sizeof(name), "Local\\rpcsx-shm-%016llx",
+                static_cast<unsigned long long>(hash));
+  return name;
+}
+
+inline std::uint64_t sectionSize(HANDLE section) {
+  struct SectionBasicInformation {
+    void *baseAddress;
+    ULONG allocationAttributes;
+    LARGE_INTEGER maximumSize;
+  };
+  using NtQuerySection = LONG(NTAPI *)(HANDLE, int, void *, ULONG, ULONG *);
+  static const auto query = reinterpret_cast<NtQuerySection>(
+      GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySection"));
+
+  SectionBasicInformation info{};
+  if (query == nullptr || query(section, 0, &info, sizeof(info), nullptr) < 0) {
+    return 0;
+  }
+  return static_cast<std::uint64_t>(info.maximumSize.QuadPart);
+}
+
+inline int registerSharedMemory(SharedMemory memory) {
+  std::lock_guard lock(sharedMemoryMutex);
+  auto fd = nextSharedMemoryFd++;
+  sharedMemories[fd] = std::move(memory);
+  return fd;
+}
+
+// The shared memory object at `path`, if a host process of the session
+// created one; -1 otherwise.
+inline int openSharedMemory(const char *path) {
+  auto name = sharedMemoryName(path);
+  HANDLE section = OpenFileMappingA(FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE,
+                                    FALSE, name.c_str());
+  if (section == nullptr) {
+    return -1;
+  }
+  return registerSharedMemory({section, sectionSize(section), name});
 }
 
 inline HANDLE osHandle(int hostFd) {
@@ -281,6 +338,12 @@ inline bool isWriteReady(int hostFd) {
 }
 
 inline int openFile(const char *path, unsigned flags, unsigned mode) {
+  if ((flags & kOpenTruncate) == 0) {
+    if (int fd = detail::openSharedMemory(path); fd >= 0) {
+      return fd;
+    }
+  }
+
   DWORD access = 0;
   int crtFlags = 0;
   switch (flags & kOpenAccessMask) {
@@ -395,22 +458,29 @@ inline std::int64_t writeFile(int hostFd, std::span<const IoVec> buffers,
       });
 }
 
-inline int createSharedMemory(const char *, std::uint64_t size) {
-  // TODO(windows-port): name the section after the path so that other guest
-  // processes can open it.
+inline int createSharedMemory(const char *path, std::uint64_t size) {
+  auto name = detail::sharedMemoryName(path);
   HANDLE section = nullptr;
   if (size != 0) {
-    section = detail::createSection(size);
+    section = detail::createSection(size, name.c_str());
     if (section == nullptr) {
       detail::setErrnoFromLastError();
       return -1;
     }
   }
 
-  std::lock_guard lock(detail::sharedMemoryMutex);
-  auto fd = detail::nextSharedMemoryFd++;
-  detail::sharedMemories[fd] = {section, size};
-  return fd;
+  // An empty file at the path, for the code that waits for it to appear (the
+  // GPU process waits for the direct memory).
+  HANDLE marker = CreateFileA(path, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+  if (marker != INVALID_HANDLE_VALUE) {
+    CloseHandle(marker);
+  }
+
+  return detail::registerSharedMemory({section, size, std::move(name)});
 }
 
 inline bool truncateFile(int hostFd, std::uint64_t size) {
@@ -425,19 +495,33 @@ inline bool truncateFile(int hostFd, std::uint64_t size) {
       return false;
     }
 
+    // The old section goes first, so that its name is free for the new one
+    // unless another process still has it open.
+    if (it->second.section != nullptr) {
+      CloseHandle(it->second.section);
+      it->second.section = nullptr;
+    }
+
+    auto &name = it->second.name;
     HANDLE section = nullptr;
     if (size != 0) {
-      section = detail::createSection(size);
+      section = detail::createSection(size, name.empty() ? nullptr
+                                                         : name.c_str());
       if (section == nullptr) {
         detail::setErrnoFromLastError();
         return false;
       }
+      if (!name.empty() && GetLastError() == ERROR_ALREADY_EXISTS) {
+        std::fprintf(stderr,
+                     "rpcsx: shared memory %s is still open elsewhere, it "
+                     "keeps its contents\n",
+                     name.c_str());
+        size = detail::sectionSize(section);
+      }
     }
 
-    if (it->second.section != nullptr) {
-      CloseHandle(it->second.section);
-    }
-    it->second = {section, size};
+    it->second.section = section;
+    it->second.size = size;
     return true;
   }
 
@@ -738,7 +822,7 @@ inline bool adoptInheritedFd(void *parentProcess, const InheritedFd &entry) {
 
   if (entry.fd >= detail::kSharedMemoryFdBase) {
     std::lock_guard lock(detail::sharedMemoryMutex);
-    detail::sharedMemories[entry.fd] = {handle, entry.size};
+    detail::sharedMemories[entry.fd] = {handle, entry.size, {}};
     detail::nextSharedMemoryFd =
         std::max(detail::nextSharedMemoryFd, entry.fd + 1);
     return true;

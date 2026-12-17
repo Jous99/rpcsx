@@ -48,6 +48,11 @@ endif()
 target_link_libraries(3rdparty_json INTERFACE nlohmann_json)
 
 add_subdirectory(LibAtrac9)
+if (MSVC OR CMAKE_CXX_SIMULATE_ID STREQUAL "MSVC")
+	# libatrac9.h declares its functions dllimport unless the library is being
+	# built as a DLL; it is a static library here.
+	target_compile_definitions(Atrac9 PUBLIC COMPILING_DLL)
+endif()
 
 if (COMPILE_FFMPEG)
 	set(FFMPEG_PATH ${CMAKE_CURRENT_SOURCE_DIR}/FFmpeg) 
@@ -92,6 +97,48 @@ if (COMPILE_FFMPEG)
 	import_ffmpeg_library(swscale)
 	import_ffmpeg_library(swresample)
 	import_ffmpeg_library(postproc)
+elseif (WIN32 AND NOT MINGW)
+	# FFmpeg's configure script needs a POSIX shell, so Windows builds link
+	# the static libraries RPCS3 builds for MSVC (see
+	# rpcs3/3rdparty/ffmpeg/CMakeLists.txt), matching its headers.
+	set(FFMPEG_PREBUILT_SOURCE ${CMAKE_CURRENT_SOURCE_DIR}/../rpcs3/3rdparty/ffmpeg)
+	set(FFMPEG_PREBUILT_ZIP ${CMAKE_BINARY_DIR}/3rdparty/ffmpeg.zip)
+	set(FFMPEG_PREBUILT_LIB ${CMAKE_BINARY_DIR}/3rdparty/ffmpeg/lib)
+
+	if (EXISTS ${FFMPEG_PREBUILT_SOURCE}/include/libavcodec/avcodec.h)
+		execute_process(
+			COMMAND git rev-parse --short HEAD
+			WORKING_DIRECTORY ${FFMPEG_PREBUILT_SOURCE}
+			OUTPUT_VARIABLE FFMPEG_PREBUILT_SHA
+			OUTPUT_STRIP_TRAILING_WHITESPACE)
+
+		if (NOT EXISTS ${FFMPEG_PREBUILT_ZIP})
+			message(STATUS "Downloading FFmpeg prebuilts...")
+			file(DOWNLOAD
+				https://github.com/RPCS3/ffmpeg-core/releases/download/${FFMPEG_PREBUILT_SHA}/ffmpeg-windows-x64.zip
+				${FFMPEG_PREBUILT_ZIP} STATUS FFMPEG_DOWNLOAD_STATUS)
+			list(GET FFMPEG_DOWNLOAD_STATUS 0 FFMPEG_DOWNLOAD_CODE)
+			if (NOT FFMPEG_DOWNLOAD_CODE EQUAL 0)
+				file(REMOVE ${FFMPEG_PREBUILT_ZIP})
+				message(WARNING "No FFmpeg prebuilts for ${FFMPEG_PREBUILT_SHA}, building without audio decoding")
+			endif()
+		endif()
+
+		if (EXISTS ${FFMPEG_PREBUILT_ZIP} AND NOT EXISTS ${FFMPEG_PREBUILT_LIB}/avcodec.lib)
+			file(MAKE_DIRECTORY ${FFMPEG_PREBUILT_LIB})
+			file(ARCHIVE_EXTRACT INPUT ${FFMPEG_PREBUILT_ZIP} DESTINATION ${FFMPEG_PREBUILT_LIB})
+		endif()
+
+		if (EXISTS ${FFMPEG_PREBUILT_LIB}/avcodec.lib)
+			foreach(name avutil swresample avcodec)
+				add_library(ffmpeg::${name} STATIC IMPORTED GLOBAL)
+				set_property(TARGET ffmpeg::${name} PROPERTY IMPORTED_LOCATION ${FFMPEG_PREBUILT_LIB}/${name}.lib)
+				set_property(TARGET ffmpeg::${name} PROPERTY INTERFACE_INCLUDE_DIRECTORIES ${FFMPEG_PREBUILT_SOURCE}/include)
+			endforeach()
+			set_property(TARGET ffmpeg::avcodec PROPERTY INTERFACE_LINK_LIBRARIES
+				ffmpeg::swresample ffmpeg::avutil bcrypt ole32 user32 ws2_32)
+		endif()
+	endif()
 endif()
 
 # Dummy target to use when lib isn't available

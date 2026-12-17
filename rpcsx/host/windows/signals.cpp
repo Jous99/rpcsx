@@ -68,6 +68,28 @@ static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
             : reinterpret_cast<std::uint64_t>(record->ExceptionAddress);
 
     if (auto guestSigno = toGuestSigno(record->ExceptionCode)) {
+      if (orbis::g_currentThread != nullptr) {
+        auto &c = *exception->ContextRecord;
+        char text[1024];
+        int n = std::snprintf(
+            text, sizeof(text),
+            " [guest] %u: fault %#lx at rip=%#llx, address=%#llx, access=%llu "
+            "rax=%llx rbx=%llx rcx=%llx rdx=%llx rsi=%llx rdi=%llx rbp=%llx "
+            "rsp=%llx ret=%llx code:",
+            static_cast<unsigned>(orbis::g_currentThread->tid),
+            static_cast<unsigned long>(record->ExceptionCode), c.Rip,
+            static_cast<unsigned long long>(faultAddress),
+            static_cast<unsigned long long>(accessType), c.Rax, c.Rbx, c.Rcx,
+            c.Rdx, c.Rsi, c.Rdi, c.Rbp, c.Rsp,
+            *reinterpret_cast<const unsigned long long *>(c.Rsp + 8));
+        auto code = reinterpret_cast<const std::uint8_t *>(c.Rip);
+        for (int i = -16; i < 16 && n < 1000; ++i) {
+          n += std::snprintf(text + n, sizeof(text) - n,
+                             i == 0 ? " [%02x]" : " %02x", code[i]);
+        }
+        text[n++] = '\n';
+        std::fwrite(text, 1, n, stderr);
+      }
       if (rx::thread::redirectGuestFault(*guestSigno, exception->ContextRecord,
                                          accessType)) {
         return EXCEPTION_CONTINUE_EXECUTION;

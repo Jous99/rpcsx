@@ -27,7 +27,7 @@ extern "C" {
 
 struct AjmFile : orbis::File {};
 
-enum {
+enum : std::uint32_t {
   AJM_RESULT_INVALID_DATA = 0x2,
   AJM_RESULT_INVALID_PARAMETER = 0x4,
   AJM_RESULT_PARTIAL_INPUT = 0x8,
@@ -41,7 +41,7 @@ enum {
   AJM_RESULT_CODEC_ERROR = 0x40000000,
 };
 
-enum {
+enum : std::uint32_t {
   AJM_IOCTL_FINALIZE = 0xc0288900,
   AJM_IOCTL_MODULE_REGISTER = 0xc0288903,
   AJM_IOCTL_MODULE_UNREGISTER = 0xc0288904,
@@ -715,7 +715,8 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
                 instance.outputBuffer.data());
             int nb_samples = swr_convert(
                 instance.resampler, &outputBuffer, frame->nb_samples,
-                frame->extended_data, frame->nb_samples);
+                const_cast<const std::uint8_t **>(frame->extended_data),
+                frame->nb_samples);
             if (nb_samples != frame->nb_samples) {
               ORBIS_LOG_FATAL("Error while converting");
               std::abort();

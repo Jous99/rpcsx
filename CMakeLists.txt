@@ -149,8 +149,8 @@ option(WITHOUT_OPENGL "Disable OpenGL" OFF)
 option(WITHOUT_OPENGLEW "Disable OpenGLEW" OFF)
 option(WITHOUT_OPENAL "Disable OpenAL" OFF)
 if(WIN32)
-    # FFmpeg is configured with a POSIX shell script, so Windows builds leave it
-    # out for now (see rpcsx/iodev/ajm-unavailable.cpp).
+    # FFmpeg is configured with a POSIX shell script, so Windows builds link
+    # RPCS3's prebuilt libraries instead (see 3rdparty/CMakeLists.txt).
     set(COMPILE_FFMPEG_DEFAULT OFF)
 else()
     set(COMPILE_FFMPEG_DEFAULT ON)
