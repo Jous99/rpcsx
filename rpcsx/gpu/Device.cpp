@@ -398,8 +398,34 @@ void Device::start() {
 
   glfwShowWindow(window);
 
+  // F11 or Alt+Enter: full screen, so the 1920x1080 image is shown pixel
+  // for pixel instead of scaled into the window's client area.
+  bool fullScreenKeyDown = false;
+  int windowedPos[2]{};
+  int windowedSize[2]{1920, 1080};
+
   while (true) {
     glfwPollEvents();
+
+    bool fullScreenKey =
+        glfwGetKey(window, GLFW_KEY_F11) == GLFW_PRESS ||
+        (glfwGetKey(window, GLFW_KEY_ENTER) == GLFW_PRESS &&
+         (glfwGetKey(window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS ||
+          glfwGetKey(window, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS));
+    if (fullScreenKey && !fullScreenKeyDown) {
+      if (glfwGetWindowMonitor(window) == nullptr) {
+        glfwGetWindowPos(window, &windowedPos[0], &windowedPos[1]);
+        glfwGetWindowSize(window, &windowedSize[0], &windowedSize[1]);
+        auto monitor = glfwGetPrimaryMonitor();
+        auto mode = glfwGetVideoMode(monitor);
+        glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height,
+                             mode->refreshRate);
+      } else {
+        glfwSetWindowMonitor(window, nullptr, windowedPos[0], windowedPos[1],
+                             windowedSize[0], windowedSize[1], 0);
+      }
+    }
+    fullScreenKeyDown = fullScreenKey;
 
     if (gpIndex > GLFW_JOYSTICK_LAST) {
       for (int i = 0; i <= GLFW_JOYSTICK_LAST; ++i) {
@@ -463,6 +489,14 @@ void Device::start() {
           if (gpState.buttons[i] == GLFW_PRESS) {
             kbPadState.buttons |= gpmap[i];
           }
+        }
+
+        // XInput pads (Xbox) do not report the guide button: View + Menu
+        // together is the PS button.
+        if (gpState.buttons[GLFW_GAMEPAD_BUTTON_BACK] == GLFW_PRESS &&
+            gpState.buttons[GLFW_GAMEPAD_BUTTON_START] == GLFW_PRESS) {
+          kbPadState.buttons &= ~(kPadBtnTouchPad | kPadBtnOptions);
+          kbPadState.buttons |= kPadBtnPs;
         }
 
         // Keep Escape as a PS button fallback while a gamepad is active (some
