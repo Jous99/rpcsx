@@ -198,7 +198,15 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
     // same timeout, so a timed wait here would never time out.
     auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(timeoutMs);
-    while (true) {
+    for (int poll = 1;; ++poll) {
+      // Now and then block and unblock again: that delivers the interrupts
+      // queued for this thread meanwhile (guest suspends, signals).
+      if (unblock && poll % 16 == 0) {
+        if (!g_scopedUnblock(false) || !g_scopedUnblock(true)) {
+          return std::errc::interrupted;
+        }
+      }
+
       result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t),
                              kCrossProcessPollMs);
       error = result ? ERROR_SUCCESS : GetLastError();

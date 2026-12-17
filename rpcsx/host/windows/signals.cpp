@@ -118,6 +118,20 @@ static LONG CALLBACK handleException(EXCEPTION_POINTERS *exception) {
     break;
   }
 
+  case EXCEPTION_BREAKPOINT:
+    // An int3 ends the process silently (0x80000003): say where it was.
+    std::fprintf(stderr, " [%s] %u: breakpoint at %p (rpcsx.exe+%#llx)\n",
+                 orbis::g_currentThread ? "guest" : "host",
+                 orbis::g_currentThread
+                     ? static_cast<unsigned>(orbis::g_currentThread->tid)
+                     : static_cast<unsigned>(GetCurrentThreadId()),
+                 record->ExceptionAddress,
+                 static_cast<unsigned long long>(
+                     static_cast<char *>(record->ExceptionAddress) -
+                     reinterpret_cast<char *>(GetModuleHandleW(nullptr))));
+    std::fflush(stderr);
+    break;
+
   default:
     // C++ exceptions, debugger breakpoints and the like.
     break;
