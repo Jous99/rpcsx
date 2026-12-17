@@ -1037,7 +1037,6 @@ void *vm::map(void *addr, std::uint64_t len, std::int32_t prot,
 
 bool vm::unmap(void *addr, std::uint64_t size) {
   size = rx::alignUp(size, kPageSize);
-  auto pages = (size + (kPageSize - 1)) >> kPageShift;
   auto address = reinterpret_cast<std::uint64_t>(addr);
 
   if (address < kMinAddress || address >= kMaxAddress || size >= kMaxAddress ||
@@ -1051,17 +1050,15 @@ bool vm::unmap(void *addr, std::uint64_t size) {
     return false;
   }
 
-  if ((address >> kBlockShift) != ((address + size - 1) >> kBlockShift)) {
-    std::println(
-        stderr,
-        "Memory error: unmap cross block range. address 0x{:x}, size=0x{:x}",
-        address, size);
-    __builtin_trap();
-  }
-
   std::lock_guard lock(g_mtx);
-  gBlocks[(address >> kBlockShift) - kFirstBlock].removeFlags(
-      (address & kBlockMask) >> kPageShift, pages, ~0);
+  // A range can cross blocks (SceShellCore unmaps 0x300000000+0x200260000):
+  // clear each block's part.
+  for (auto begin = address; begin < address + size;) {
+    auto end = std::min(address + size, (begin | kBlockMask) + 1);
+    gBlocks[(begin >> kBlockShift) - kFirstBlock].removeFlags(
+        (begin & kBlockMask) >> kPageShift, (end - begin) >> kPageShift, ~0);
+    begin = end;
+  }
   if (auto thr = orbis::g_currentThread) {
     if (auto gpu = amdgpu::DeviceCtl{orbis::g_context->gpuDevice}) {
       gpu.submitUnmapMemory(thr->tproc->pid, address, size);

@@ -19,6 +19,11 @@
 #include "vfs.hpp"
 #include "vm.hpp"
 #include "xbyak/xbyak.h"
+#include <chrono>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <thread>
 #include <optional>
 #include <rx/Rc.hpp>
 #include <rx/Version.hpp>
@@ -26,11 +31,13 @@
 #include <rx/hexdump.hpp>
 
 #include "elf.hpp"
+#include "rpcsx/host/Context.hpp"
 #include "rpcsx/host/File.hpp"
 #include "rpcsx/host/Thread.hpp"
 
 #include <orbis/KernelAllocator.hpp>
 #include <orbis/KernelContext.hpp>
+#include <orbis/sys/syscall.hpp>
 #include <orbis/KernelObject.hpp>
 #include <orbis/module.hpp>
 #include <orbis/module/Module.hpp>
@@ -102,9 +109,157 @@ static void unlockStderr() {
 #endif
 }
 
+// RPCSX_DUMP_THREADS=<seconds>: every <seconds>, list the guest threads of
+// this process that have been inside one syscall for longer than that, with
+// their guest backtraces. Finds what a stuck process waits for.
+namespace {
+struct PendingSyscall {
+  orbis::Thread *thread;
+  int id;
+  std::uint64_t args[4];
+  std::chrono::steady_clock::time_point since;
+};
+
+std::mutex g_pendingSyscallsMtx;
+std::map<orbis::lwpid_t, PendingSyscall> g_pendingSyscalls;
+// Every guest thread of this process seen making a syscall, until it exits.
+std::map<orbis::lwpid_t, orbis::Thread *> g_knownThreads;
+
+int threadDumpInterval() {
+  static int interval = [] {
+    auto value = std::getenv("RPCSX_DUMP_THREADS");
+    return value != nullptr ? std::atoi(value) : 0;
+  }();
+  return interval;
+}
+
+void runThreadDumper(int interval) {
+  while (true) {
+    std::this_thread::sleep_for(std::chrono::seconds(interval));
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard lock(g_pendingSyscallsMtx);
+    lockStderr();
+    std::fprintf(stderr, "==== blocked guest threads ====\n");
+    for (auto &[tid, pending] : g_pendingSyscalls) {
+      auto seconds = std::chrono::duration_cast<std::chrono::seconds>(
+                         now - pending.since)
+                         .count();
+      auto name = getSyscallName(pending.thread, pending.id);
+      if (seconds < interval) {
+        std::fprintf(stderr, "[%u] %s: in %s\n", static_cast<unsigned>(tid),
+                     pending.thread->name.c_str(),
+                     name != nullptr ? name : "?");
+        continue;
+      }
+      std::fprintf(stderr, "[%u] %s: %s(%#llx, %#llx, %#llx, %#llx) for %llds\n",
+                   static_cast<unsigned>(tid), pending.thread->name.c_str(),
+                   name != nullptr ? name : "?",
+                   static_cast<unsigned long long>(pending.args[0]),
+                   static_cast<unsigned long long>(pending.args[1]),
+                   static_cast<unsigned long long>(pending.args[2]),
+                   static_cast<unsigned long long>(pending.args[3]),
+                   static_cast<long long>(seconds));
+      pending.thread->tproc->ops->where(pending.thread);
+
+      // Frame pointers are often missing in guest code: list the stack words
+      // that point into loaded modules, the likely return addresses.
+      if (pending.thread->context != nullptr) {
+        auto rsp = rpcsx::host::readRegister(pending.thread->context,
+                                             orbis::RegisterId::rsp);
+        auto end = reinterpret_cast<std::uint64_t>(
+            pending.thread->stackEnd);
+        auto start = reinterpret_cast<std::uint64_t>(
+            pending.thread->stackStart);
+        if (rsp >= start && rsp < end) {
+          int found = 0;
+          for (auto p = rsp & ~7ull; p + 8 <= end && p < rsp + 0x4000 &&
+                                     found < 40;
+               p += 8) {
+            auto value = *reinterpret_cast<const std::uint64_t *>(p);
+            char text[512];
+            if (rx::printAddressLocation(text, sizeof(text), pending.thread,
+                                         value) != 0) {
+              std::fprintf(stderr, "    stack+%#llx: %s\n",
+                           static_cast<unsigned long long>(p - rsp), text);
+              ++found;
+            }
+          }
+        }
+      }
+    }
+#ifdef _WIN32
+    // Threads running guest code: sample where they are. Each is suspended
+    // only long enough to read its registers, so no suspended thread holds a
+    // lock the printing needs.
+    for (auto &[tid, thread] : g_knownThreads) {
+      if (g_pendingSyscalls.contains(tid) || thread->nativeHandle == nullptr) {
+        continue;
+      }
+      auto handle = static_cast<HANDLE>(thread->nativeHandle);
+      rpcsx::host::NativeContext context;
+      context.cpu.ContextFlags = CONTEXT_FULL;
+      if (SuspendThread(handle) == static_cast<DWORD>(-1)) {
+        continue;
+      }
+      bool ok = GetThreadContext(handle, &context.cpu);
+      ResumeThread(handle);
+      if (!ok) {
+        continue;
+      }
+      std::fprintf(stderr, "[%u] %s: running, rip=%#llx\n",
+                   static_cast<unsigned>(tid), thread->name.c_str(),
+                   static_cast<unsigned long long>(context.cpu.Rip));
+      rx::printStackTrace(&context, thread, 2);
+    }
+#endif
+    std::fprintf(stderr, "===============================\n");
+    unlockStderr();
+  }
+}
+
+void trackSyscallEnter(orbis::Thread *thread, int id, uint64_t *args,
+                       int argsCount) {
+  static std::once_flag started;
+  std::call_once(started, [] {
+    std::thread(runThreadDumper, threadDumpInterval()).detach();
+  });
+
+  PendingSyscall pending{thread, id, {}, std::chrono::steady_clock::now()};
+  for (int i = 0; i < argsCount && i < 4; ++i) {
+    pending.args[i] = args[i];
+  }
+  std::lock_guard lock(g_pendingSyscallsMtx);
+  if (id == orbis::kSYS_thr_exit) {
+    g_knownThreads.erase(thread->tid);
+    return;
+  }
+  g_knownThreads[thread->tid] = thread;
+  g_pendingSyscalls[thread->tid] = pending;
+}
+
+void trackSyscallExit(orbis::Thread *thread) {
+  std::lock_guard lock(g_pendingSyscallsMtx);
+  g_pendingSyscalls.erase(thread->tid);
+}
+} // namespace
+
+// RPCSX_TRACE_PID=<guest pid>: trace every syscall of that guest process,
+// even after execve (which turns --trace off).
+static bool isTracedProcess(orbis::Thread *thread) {
+  static int pid = [] {
+    auto value = std::getenv("RPCSX_TRACE_PID");
+    return value != nullptr ? std::atoi(value) : 0;
+  }();
+  return pid != 0 && thread->tproc != nullptr && thread->tproc->pid == pid;
+}
+
 static void onSysEnter(orbis::Thread *thread, int id, uint64_t *args,
                        int argsCount) {
-  if (!g_traceSyscalls) {
+  if (threadDumpInterval() > 0 && args != nullptr) {
+    trackSyscallEnter(thread, id, args, argsCount);
+  }
+
+  if (!g_traceSyscalls && !isTracedProcess(thread)) {
     return;
   }
   lockStderr();
@@ -130,7 +285,11 @@ static void onSysEnter(orbis::Thread *thread, int id, uint64_t *args,
 
 static void onSysExit(orbis::Thread *thread, int id, uint64_t *args,
                       int argsCount, orbis::SysResult result) {
-  if (!result.isError() && !g_traceSyscalls) {
+  if (threadDumpInterval() > 0) {
+    trackSyscallExit(thread);
+  }
+
+  if (!result.isError() && !g_traceSyscalls && !isTracedProcess(thread)) {
     return;
   }
 
@@ -570,38 +729,79 @@ int guestExec(orbis::Thread *mainThread,
 #ifdef _WIN32
 orbis::SysResult rpcsx::forkHostProcess(ForkInfo *info) {
   char address[32];
-  std::snprintf(address, sizeof(address), "%llx",
-                static_cast<unsigned long long>(
-                    reinterpret_cast<std::uintptr_t>(info)));
+  std::snprintf(
+      address, sizeof(address), "%llx",
+      static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(info)));
 
-  auto hostPid = rpcsx::host::spawnSelf({"--fork", address});
-  if (hostPid < 0) {
-    return orbis::ErrorCode::AGAIN;
-  }
-
-  info->process->hostPid = hostPid;
-
-  // The kernel heap is shared with the new process, so it reports through
-  // info->state.
-  while (true) {
-    auto state = info->state.load();
-    if (state == kForkStarted) {
-      return {};
-    }
-    if (state == kForkFailed) {
+  // Windows places some memory of a new process (heap, stack) at random
+  // addresses before rpcsx runs; when that lands on the parent's guest memory
+  // the child fails, and a new host process gets another layout.
+  for (int attempt = 0;; ++attempt) {
+    info->state.store(kForkPending);
+    auto hostPid = rpcsx::host::spawnSelf({"--fork", address});
+    if (hostPid < 0) {
       return orbis::ErrorCode::AGAIN;
     }
 
-    int status = 0;
-    if (rpcsx::host::waitProcess(hostPid, 1 /* WNOHANG */, status) ==
-        hostPid) {
-      std::fprintf(stderr, "rpcsx: fork: host process %lld exited (%d)\n",
-                   static_cast<long long>(hostPid), status >> 8);
-      return orbis::ErrorCode::AGAIN;
+    info->process->hostPid = hostPid;
+
+    // The kernel heap is shared with the new process, so it reports through
+    // info->state.
+    while (true) {
+      auto state = info->state.load();
+      if (state == kForkStarted) {
+        return {};
+      }
+      if (state == kForkFailed) {
+        int status = 0;
+        rpcsx::host::waitProcess(hostPid, 0, status);
+        if (attempt < 8) {
+          std::fprintf(stderr, "rpcsx: fork: retrying in a new host process\n");
+          break;
+        }
+        return orbis::ErrorCode::AGAIN;
+      }
+
+      int status = 0;
+      if (rpcsx::host::waitProcess(hostPid, 1 /* WNOHANG */, status) ==
+          hostPid) {
+        std::fprintf(stderr, "rpcsx: fork: host process %lld exited (%d)\n",
+                     static_cast<long long>(hostPid), status >> 8);
+        return orbis::ErrorCode::AGAIN;
+      }
+
+      static_cast<void>(info->state.wait(state, std::chrono::milliseconds(50)));
+    }
+  }
+}
+
+// `rpcsx.exe --gpu`, started by rx::createGpuDevice(): the GPU process of
+// the session, as the watchdog forks it on Linux (runGPU in watchdog.cpp).
+static int runGpuProcess() {
+  if (!orbis::attachAllocator()) {
+    std::fprintf(stderr,
+                 "rpcsx: failed to attach to the kernel heap (error %lu)\n",
+                 GetLastError());
+    return 1;
+  }
+
+  rpcsx::host::redirectStandardOutput("log-gpu.txt");
+  rpcsx::host::setCurrentThreadName("rpcsx-gpu");
+
+  amdgpu::DeviceCtl gpu;
+  {
+    std::lock_guard lock(orbis::g_context->gpuDeviceMtx);
+    if (orbis::g_context->gpuDevice != nullptr) {
+      return 0;
     }
 
-    static_cast<void>(info->state.wait(state, std::chrono::milliseconds(50)));
+    gpu = amdgpu::DeviceCtl::createDevice();
+    orbis::g_context->gpuDevice = gpu.getOpaque();
   }
+
+  std::printf("rpcsx: GPU process started\n");
+  gpu.start();
+  return 0;
 }
 
 int rpcsx::runForkedProcess(ForkInfo *info) {
@@ -892,6 +1092,9 @@ int main(int argc, const char *argv[]) {
 #endif
   applyLogLevelFromEnv();
 #ifdef _WIN32
+  if (argc == 2 && argv[1] == std::string_view("--gpu")) {
+    return runGpuProcess();
+  }
   if (argc == 3 && argv[1] == std::string_view("--fork")) {
     return rpcsx::runForkedProcess(reinterpret_cast<rpcsx::ForkInfo *>(
         std::strtoull(argv[2], nullptr, 16)));
@@ -1321,6 +1524,10 @@ int main(int argc, const char *argv[]) {
   orbis::g_context->regMgrInt[0x2860300] = 0; // Arcade mode
   orbis::g_context->regMgrInt[0x7010000] = 0; // auto login
   orbis::g_context->regMgrInt[0x9010000] = 0; // video out color effect
+  // Pending user data action, -1 when there is none. SceShellCore acts on
+  // any other value at boot: it requests a database rebuild, which needs safe
+  // mode, so the app database never opens and ShellUI waits for it forever.
+  orbis::g_context->regMgrInt[0x7410000] = 0xffffffff;
 
   if (!isSystem) {
     ipmi::createMiniSysCoreObjects(initProcess);

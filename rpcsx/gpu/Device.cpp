@@ -67,6 +67,19 @@ static vk::Context createVkContext(Device *device) {
   bool enableValidation = rx::g_config.validateGpu;
 
   for (std::size_t process = 0; process < 6; ++process) {
+#ifdef _WIN32
+    // Windows already has heaps, stacks and system pages in the first range
+    // (and reserved it early, as guest processes do): those stay the host's.
+    auto used = rx::mem::reserveAvailable(
+        reinterpret_cast<void *>(orbis::kMinAddress +
+                                 orbis::kMaxAddress * process),
+        orbis::kMaxAddress - orbis::kMinAddress);
+    for (auto [begin, end] : used) {
+      std::println(stderr, "GPU: {:#x}-{:#x} is used by the host", begin,
+                   end);
+    }
+    continue;
+#endif
     if (!rx::mem::reserve(
             reinterpret_cast<void *>(orbis::kMinAddress +
                                      orbis::kMaxAddress * process),
@@ -561,7 +574,25 @@ void Device::submitCommand(Ring &ring, std::span<const std::uint32_t> command) {
 
   std::scoped_lock lock(writeCommandMtx);
   if (ring.wptr + command.size() > ring.base + ring.size) {
-    while (ring.wptr != ring.rptr) {
+    // GraphicsPipe::processAllRings parks a ring it cannot finish in
+    // delayedRings and moves its rptr to wptr, so rptr == wptr does not mean
+    // the GPU has read everything: wait for those copies too, or the wrap
+    // overwrites commands not read yet (GnmCompositor then waits forever
+    // for an EOP and the screen stays black).
+    auto isRead = [&] {
+      if (ring.wptr != ring.rptr) {
+        return false;
+      }
+      for (auto &pipe : graphicsPipes) {
+        for (auto &delayed : pipe.delayedRings) {
+          if (delayed.base == ring.base && delayed.rptr != delayed.wptr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    while (!isRead()) {
     }
 
     for (auto it = ring.wptr; it < ring.base + ring.size; ++it) {
@@ -760,6 +791,7 @@ void Device::onCommandBuffer(std::uint32_t pid, int cmdHeader,
 
 bool Device::processPipes() {
   bool allProcessed = true;
+
 
   commandPipe.processAllRings();
 

@@ -858,8 +858,12 @@ bool GraphicsPipe::processAllRings() {
           continue;
         }
 
+        // Read wptr once: guest processes append to the ring meanwhile, and
+        // commands added between two reads would be in neither ring.
+        auto wptr = ring.wptr;
         delayedRing = ring;
-        ring.rptr = ring.wptr;
+        delayedRing.wptr = wptr;
+        ring.rptr = wptr;
         break;
       }
 
@@ -871,6 +875,19 @@ bool GraphicsPipe::processAllRings() {
     for (auto &ring : delayedRings) {
       if (ring.rptr == ring.wptr) {
         continue;
+      }
+
+      // An INDIRECT_BUFFER here replaces a deQueue (setDeQueue); the next
+      // delayed ring must not replace it again before it runs, or that
+      // buffer is lost (with the EOP GnmCompositor waits for).
+      bool deQueuesIdle = true;
+      for (auto &deQueue : deQueues) {
+        if (deQueue.rptr != deQueue.wptr) {
+          deQueuesIdle = false;
+        }
+      }
+      if (!deQueuesIdle) {
+        break;
       }
 
       processRing(ring);
@@ -1333,7 +1350,32 @@ bool GraphicsPipe::waitRegMem(Ring &ring) {
     pollData = *RemoteMemory{ring.vmId}.getPointer<std::uint32_t>(pollAddress);
   }
 
-  return compare(function, pollData, mask, reference);
+  bool done = compare(function, pollData, mask, reference);
+
+  // Report a wait that does not end, once per packet: a CPU write the GPU
+  // never sees stalls the whole ring.
+  thread_local const volatile std::uint32_t *stalledPacket = nullptr;
+  thread_local std::chrono::steady_clock::time_point stallStart;
+  thread_local bool stallReported = false;
+  if (done) {
+    stalledPacket = nullptr;
+  } else if (stalledPacket != ring.rptr) {
+    stalledPacket = ring.rptr;
+    stallStart = std::chrono::steady_clock::now();
+    stallReported = false;
+  } else if (!stallReported && std::chrono::steady_clock::now() - stallStart >
+                                   std::chrono::seconds(5)) {
+    stallReported = true;
+    std::println(stderr,
+                 "gpu: WAIT_REG_MEM stalled 5s: vmId {} memSpace {} address "
+                 "{:#x} function {} reference {:#x} mask {:#x} value {:#x}",
+                 ring.vmId, memSpace,
+                 (pollAddressLo & ~3) |
+                     (static_cast<std::uint64_t>(pollAddressHi) << 32),
+                 function, reference, mask, pollData);
+  }
+
+  return done;
 }
 
 bool GraphicsPipe::indirectBufferConst(Ring &ring) {

@@ -347,8 +347,11 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
         break;
       }
 
-      auto waitTimeout = std::chrono::duration_cast<std::chrono::microseconds>(
-          timeoutPoint - now);
+      // At most 10 ms: see the wait without a timeout below.
+      auto waitTimeout = std::min(
+          std::chrono::duration_cast<std::chrono::microseconds>(timeoutPoint -
+                                                                now),
+          std::chrono::microseconds(10'000));
       if (canSleep) {
         if (waitTimeout.count() > 1000) {
           orbis::scoped_unblock unblock;
@@ -361,7 +364,11 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
       if (canSleep) {
         std::lock_guard lock(kq->mtx);
         orbis::scoped_unblock unblock;
-        kq->cv.wait(kq->mtx);
+        // Events are emitted without kq->mtx (EventEmitter::emit), so one
+        // that fires between the check above and this wait wakes nobody:
+        // look again every 10 ms. Without it GnmCompositor misses GPU EOP
+        // events and the screen stays black after the boot logo.
+        kq->cv.wait(kq->mtx, 10'000);
       } else {
         std::this_thread::sleep_for(std::chrono::microseconds(30));
       }
