@@ -352,13 +352,16 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
           std::chrono::duration_cast<std::chrono::microseconds>(timeoutPoint -
                                                                 now),
           std::chrono::microseconds(10'000));
-      if (canSleep) {
-        if (waitTimeout.count() > 1000) {
-          orbis::scoped_unblock unblock;
-          kq->cv.wait(kq->mtx, waitTimeout.count());
-        } else {
-          kq->cv.wait(kq->mtx, waitTimeout.count());
-        }
+      // Host descriptors (sockets, pipes) are polled: wait at most 1 ms for
+      // them instead of spinning, which kept a core busy per waiting thread.
+      if (!canSleep) {
+        waitTimeout = std::min(waitTimeout, std::chrono::microseconds(1000));
+      }
+      if (waitTimeout.count() > 1000) {
+        orbis::scoped_unblock unblock;
+        kq->cv.wait(kq->mtx, waitTimeout.count());
+      } else {
+        kq->cv.wait(kq->mtx, waitTimeout.count());
       }
     } else {
       if (canSleep) {
@@ -370,7 +373,8 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
         // events and the screen stays black after the boot logo.
         kq->cv.wait(kq->mtx, 10'000);
       } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(30));
+        std::lock_guard lock(kq->mtx);
+        kq->cv.wait(kq->mtx, 1000);
       }
     }
   }

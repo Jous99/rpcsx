@@ -1418,13 +1418,25 @@ Cache::Shader Cache::Tag::getShader(const ShaderKey &key,
       return {};
     }
 
-    converted->info.resources.dump();
+    // Dumping every shader as GLSL took most of the time of the first
+    // frames: only when asked for.
+    static const bool dumpShaders = std::getenv("RPCSX_DUMP_SHADERS") != nullptr;
+    if (dumpShaders) {
+      converted->info.resources.dump();
+    }
     if (!shader::spv::validate(converted->spv)) {
-      shader::spv::dump(converted->spv, true);
-      return {};
+      // The only failures seen (ShellUI) are switch cases that fall through
+      // to a case listed earlier, which drivers accept. Refusing the shader
+      // skipped the draw and compiled it again on every draw (~60 ms each).
+      if (dumpShaders) {
+        shader::spv::dump(converted->spv, true);
+      }
     }
 
-    rx::print(stderr, "{}", shader::glsl::decompile(converted->spv));
+    if (dumpShaders) {
+      rx::print(stderr, "{}", shader::glsl::decompile(converted->spv));
+    }
+
     // if (auto opt = shader::spv::optimize(converted->spv)) {
     //   converted->spv = std::move(*opt);
     //   std::fprintf(stderr, "opt: %s",

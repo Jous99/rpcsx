@@ -605,10 +605,15 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
               // ShellUI does not survive.
               static bool reported = false;
               if (!std::exchange(reported, true)) {
-                ORBIS_LOG_WARNING("AT9: restarting at a superframe", err,
+                ORBIS_LOG_WARNING("AT9: the guest started a new superframe", err,
                                   instance.at9.superFrameDataIdx);
               }
-              resetAt9(&instance);
+              // Only the frame position: a full reset per job (resetAt9)
+              // rebuilds the decoder tables and took a whole CPU core.
+              static_cast<Atrac9Handle *>(instance.at9.handle)
+                  ->frame.IndexInSuperframe = 0;
+              instance.at9.superFrameDataIdx = 0;
+              instance.at9.superFrameDataLeft = instance.at9.superFrameSize;
               err = decode();
             }
             if (err != ERR_SUCCESS) {

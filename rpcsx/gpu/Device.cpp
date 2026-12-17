@@ -19,6 +19,7 @@
 #include "shaders/rdna-semantic-spirv.hpp"
 #include "vk.hpp"
 #include <chrono>
+#include <map>
 #include <cstdio>
 #include <cstdlib>
 #include <rpcsx/host/File.hpp>
@@ -1027,6 +1028,21 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
         .height = static_cast<uint32_t>(height),
     });
   };
+
+  {
+    // Flips per process every 5 s: the real frame rate of each one.
+    static std::map<std::uint32_t, int> counts;
+    static auto last = std::chrono::steady_clock::now();
+    ++counts[pid];
+    auto now = std::chrono::steady_clock::now();
+    if (now - last >= std::chrono::seconds(5)) {
+      for (auto [p, n] : counts) {
+        std::println(stderr, "fps of pid {}: {:.1f}", p, n / 5.0);
+      }
+      counts.clear();
+      last = now;
+    }
+  }
 
   // Several system processes flip to the same host window (e.g.
   // SceSysAvControl keeps presenting black frames while GnmCompositor shows

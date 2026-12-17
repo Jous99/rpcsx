@@ -889,7 +889,7 @@ static void transformToFlat(spv::Context &context, ir::RegionLike region) {
     }
 
     if (auto block = inst.cast<ir::Block>()) {
-      std::cout << "processing " << context.ns.getNameOf(block) << "\n";
+      // std::cout << "processing " << context.ns.getNameOf(block) << "\n";
       unwrapBlock(block);
       block.erase();
       continue;
