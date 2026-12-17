@@ -105,6 +105,10 @@ void rx::startWatchdog() {
   std::error_code ec;
   std::filesystem::path shmPath = getShmPath();
 
+  // A session that was killed leaves its directory behind, and Windows
+  // reuses process ids: start from an empty one.
+  std::filesystem::remove_all(shmPath, ec);
+
   if (!std::filesystem::create_directories(shmPath / "guest", ec)) {
     std::fprintf(stderr, "failed to create shared memory directory %s: %s\n",
                  g_shmPath, ec.message().c_str());

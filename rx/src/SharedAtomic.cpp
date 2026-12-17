@@ -144,6 +144,7 @@ int shared_atomic32::notify_n(int count) const {
 #define NOMINMAX
 #endif
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <windows.h>
 
@@ -189,17 +190,34 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
         std::min<long long>(ms, static_cast<long long>(INFINITE - 1)));
   }
 
-  bool polling = isCrossProcess(this) && timeoutMs > kCrossProcessPollMs;
-  if (polling) {
-    timeoutMs = kCrossProcessPollMs;
-  }
-
-  BOOL result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t), timeoutMs);
-  DWORD error = result ? ERROR_SUCCESS : GetLastError();
-  if (polling && !result && error == ERROR_TIMEOUT) {
-    // Not a timeout of the caller: look at the value again.
-    result = TRUE;
-    error = ERROR_SUCCESS;
+  BOOL result;
+  DWORD error;
+  if (isCrossProcess(this) && timeoutMs > kCrossProcessPollMs) {
+    // Poll until the value changes or the caller's own timeout passes. Each
+    // poll must not look like a spurious wake: callers retry those with the
+    // same timeout, so a timed wait here would never time out.
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeoutMs);
+    while (true) {
+      result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t),
+                             kCrossProcessPollMs);
+      error = result ? ERROR_SUCCESS : GetLastError();
+      if (result || error != ERROR_TIMEOUT) {
+        break;
+      }
+      if (load(std::memory_order::relaxed) != oldValue) {
+        result = TRUE;
+        error = ERROR_SUCCESS;
+        break;
+      }
+      if (timeoutMs != INFINITE &&
+          std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+    }
+  } else {
+    result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t), timeoutMs);
+    error = result ? ERROR_SUCCESS : GetLastError();
   }
 
   if (unblock) {

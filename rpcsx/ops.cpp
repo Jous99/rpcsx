@@ -1046,7 +1046,13 @@ void unblock(Thread *thread) {
   rx::thread::copyContext(thread, thread->sigReturns.emplace_back(),
                           *rpcsx::host::nativeContext(thread->context));
 
+#ifdef _WIN32
+  // Windows interrupts run on the host stack, so no alt stack is needed; a
+  // 64 MB malloc/free on every blocking wait jammed the heap lock.
+  void *altStack = nullptr;
+#else
   auto altStack = malloc(rx::thread::getSigAltStackSize());
+#endif
   thread->altStack.push_back(altStack);
   rx::thread::setupSignalStack(altStack);
 
