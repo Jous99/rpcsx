@@ -167,6 +167,28 @@ std::string getAbsolutePath(std::string path, Thread *thread) {
 
   path = std::filesystem::path(path).lexically_normal().generic_string();
 
+  // Sandboxed processes get "system" as their sandbox word, so they reach
+  // their sandbox mounts through /system. These are the ones ShellCore mounts
+  // from elsewhere; left on /system, ShellUI found no av_content.db, flagged
+  // the databases as corrupt and rebooted with CE-33021-9.
+  if (thread->tproc->isInSandbox) {
+    static constexpr std::pair<std::string_view, std::string_view>
+        kSandboxMounts[] = {
+            {"/system/common/mms", "/system_data/common/mms"},
+            {"/system/common/playready", "/user/common/playready"},
+            {"/system/common_temp", "/user/temp/common_temp"},
+            {"/system/sqlite", "/system_data/nobackup/temp/sqlite/other"},
+            {"/system/priv/mms", "/system_data/priv/mms"},
+        };
+    for (auto [from, to] : kSandboxMounts) {
+      if (path.starts_with(from) &&
+          (path.size() == from.size() || path[from.size()] == '/')) {
+        path = std::string(to) + path.substr(from.size());
+        break;
+      }
+    }
+  }
+
   if (!path.starts_with("/dev") &&
       !path.starts_with("/system")) { // fixme: implement devfs mount
     path = std::string(thread->tproc->root) + "/" + path;
