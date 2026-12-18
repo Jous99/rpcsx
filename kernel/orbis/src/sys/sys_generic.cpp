@@ -325,65 +325,156 @@ orbis::SysResult orbis::sys_ioctl(Thread *thread, sint fd, ulong com,
   std::lock_guard lock(file->mtx);
   return ioctl(file.get(), com, data, thread);
 }
+// select() over the descriptors whose file has a poll op (host sockets);
+// any other descriptor never becomes ready. `timeout` < 0 waits forever.
+static orbis::SysResult selectFiles(orbis::Thread *thread, orbis::sint nd,
+                                   orbis::ptr<void> in, orbis::ptr<void> ou,
+                                   orbis::ptr<void> ex,
+                                   std::chrono::nanoseconds timeout) {
+  using namespace orbis;
+  if (nd < 0) {
+    return ErrorCode::INVAL;
+  }
+  nd = std::min(nd, 1024);
+  auto bytes = static_cast<std::size_t>((nd + 63) / 64) * 8;
+
+  // FreeBSD poll events checked for the read and write sets.
+  constexpr std::uint32_t kEvents[] = {1, 4};
+  ptr<void> sets[] = {in, ou};
+  std::byte want[2][128]{};
+  for (int i = 0; i < 2; ++i) {
+    if (sets[i] != nullptr) {
+      ORBIS_RET_ON_ERROR(ureadRaw(want[i], sets[i], bytes));
+    }
+  }
+
+  auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (true) {
+    std::byte ready[2][128]{};
+    int count = 0;
+    for (int i = 0; i < 2; ++i) {
+      for (sint fd = 0; fd < nd; ++fd) {
+        if ((std::to_integer<int>(want[i][fd / 8]) & (1 << (fd % 8))) == 0) {
+          continue;
+        }
+        auto file = thread->tproc->fileDescriptors.get(fd);
+        if (file == nullptr) {
+          return ErrorCode::BADF;
+        }
+        if (file->ops != nullptr && file->ops->poll != nullptr &&
+            file->ops->poll(file.get(), kEvents[i], thread) == ErrorCode{}) {
+          ready[i][fd / 8] |= std::byte(1 << (fd % 8));
+          ++count;
+        }
+      }
+    }
+
+    if (count > 0 || (timeout.count() >= 0 &&
+                      std::chrono::steady_clock::now() >= deadline)) {
+      for (int i = 0; i < 2; ++i) {
+        if (sets[i] != nullptr) {
+          ORBIS_RET_ON_ERROR(uwriteRaw(sets[i], ready[i], bytes));
+        }
+      }
+      if (ex != nullptr) {
+        std::byte none[128]{};
+        ORBIS_RET_ON_ERROR(uwriteRaw(ex, none, bytes));
+      }
+      thread->retval[0] = count;
+      return {};
+    }
+
+    orbis::scoped_unblock_now unblock;
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+  }
+}
+
 orbis::SysResult orbis::sys_pselect(Thread *thread, sint nd, ptr<fd_set> in,
                                     ptr<fd_set> ou, ptr<fd_set> ex,
                                     ptr<const timespec> ts,
                                     ptr<const sigset_t> sm) {
-  // Minimal pselect, like sys_select above: descriptor readiness is not
-  // tracked yet, so nothing ever becomes ready. Returning NOSYS made daemons
-  // that wait on their sockets (SceVdecProxy) exit, and SceSysCore then shut
-  // the system down for a missing daemon. Now they idle instead.
-  if (nd < 0) {
-    return ErrorCode::INVAL;
-  }
-
-  if (ts == nullptr) {
-    orbis::scoped_unblock_now unblock;
-    std::this_thread::sleep_for(std::chrono::days(1));
-    return ErrorCode::INTR;
-  }
-
-  timespec timeout;
-  ORBIS_RET_ON_ERROR(uread(timeout, ts));
-  if (timeout.sec < 0 || timeout.nsec < 0 || timeout.nsec >= 1'000'000'000) {
-    return ErrorCode::INVAL;
-  }
-
-  {
-    orbis::scoped_unblock_now unblock;
-    std::this_thread::sleep_for(std::chrono::seconds(timeout.sec) +
-                                std::chrono::nanoseconds(timeout.nsec));
-  }
-
-  // Timed out with no ready descriptors: clear the requested sets.
-  auto bytes = static_cast<std::size_t>((nd + 63) / 64) * 8;
-  for (auto set : {in, ou, ex}) {
-    if (set != nullptr) {
-      std::memset(set, 0, bytes);
+  std::chrono::nanoseconds timeout{-1};
+  if (ts != nullptr) {
+    timespec value;
+    ORBIS_RET_ON_ERROR(uread(value, ts));
+    if (value.sec < 0 || value.nsec < 0 || value.nsec >= 1'000'000'000) {
+      return ErrorCode::INVAL;
     }
+    timeout = std::chrono::seconds(value.sec) +
+              std::chrono::nanoseconds(value.nsec);
   }
-
-  thread->retval[0] = 0;
-  return {};
+  return selectFiles(thread, nd, in, ou, ex, timeout);
 }
 orbis::SysResult orbis::sys_select(Thread *thread, sint nd,
                                    ptr<struct fd_set_t> in,
                                    ptr<struct fd_set_t> out,
                                    ptr<struct fd_set_t> ex,
                                    ptr<struct timeval> tv) {
-  if (tv == nullptr) {
-    orbis::scoped_unblock_now unblock;
-    std::this_thread::sleep_for(std::chrono::days(1));
-  } else {
-    std::this_thread::sleep_for(std::chrono::seconds(tv->tv_sec));
-    return orbis::ErrorCode::TIMEDOUT;
+  std::chrono::nanoseconds timeout{-1};
+  if (tv != nullptr) {
+    timeval value;
+    ORBIS_RET_ON_ERROR(uread(value, tv));
+    if (value.tv_sec < 0 || value.tv_usec < 0 || value.tv_usec >= 1'000'000) {
+      return ErrorCode::INVAL;
+    }
+    timeout = std::chrono::seconds(value.tv_sec) +
+              std::chrono::microseconds(value.tv_usec);
   }
-
-  return {};
+  return selectFiles(thread, nd, in, out, ex, timeout);
 }
+namespace orbis {
+struct pollfd {
+  sint fd;
+  sshort events;
+  sshort revents;
+};
+} // namespace orbis
+
+// Same readiness rules as selectFiles(). fs_cleaner sleeps forever with
+// poll(NULL, 0, -1); NOSYS made it exit, and SceSysCore then shut the
+// system down for a missing daemon (CE-33021-9).
 orbis::SysResult orbis::sys_poll(Thread *thread, ptr<struct pollfd> fds,
                                  uint nfds, sint timeout) {
-  return ErrorCode::NOSYS;
+  if (nfds > 1024) {
+    return ErrorCode::INVAL;
+  }
+
+  auto deadline = std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(timeout);
+  while (true) {
+    int count = 0;
+    for (uint i = 0; i < nfds; ++i) {
+      pollfd entry;
+      ORBIS_RET_ON_ERROR(uread(entry, fds + i));
+      entry.revents = 0;
+      if (entry.fd >= 0) {
+        auto file = thread->tproc->fileDescriptors.get(entry.fd);
+        if (file == nullptr) {
+          entry.revents = 0x20; // POLLNVAL
+        } else if (file->ops != nullptr && file->ops->poll != nullptr) {
+          for (sshort event : {sshort(1), sshort(4)}) {
+            if ((entry.events & event) &&
+                file->ops->poll(file.get(), event, thread) == ErrorCode{}) {
+              entry.revents |= event;
+            }
+          }
+        }
+      }
+      if (entry.revents != 0) {
+        ++count;
+      }
+      ORBIS_RET_ON_ERROR(uwrite(fds + i, entry));
+    }
+
+    if (count > 0 ||
+        (timeout >= 0 && std::chrono::steady_clock::now() >= deadline)) {
+      thread->retval[0] = count;
+      return {};
+    }
+
+    orbis::scoped_unblock_now unblock;
+    std::this_thread::sleep_for(std::chrono::milliseconds(nfds ? 2 : 100));
+  }
 }
 orbis::SysResult orbis::sys_openbsd_poll(Thread *thread, ptr<struct pollfd> fds,
                                          uint nfds, sint timeout) {

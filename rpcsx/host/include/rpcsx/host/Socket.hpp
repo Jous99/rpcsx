@@ -23,6 +23,8 @@ inline bool listenSocket(int hostFd, int backlog);
 inline int acceptSocket(int hostFd);
 inline std::int64_t receiveSocket(int hostFd, void *data, std::size_t size,
                                   int flags);
+// Host process id of the other end of a connected AF_UNIX socket, or -1.
+inline std::int64_t getSocketPeerProcessId(int hostFd);
 } // namespace rpcsx::host
 
 #if defined(__linux__)

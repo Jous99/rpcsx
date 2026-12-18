@@ -562,6 +562,23 @@ static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
     return {};
   }
 
+  case 0x40049303: { // pid of the process at the other end
+    // SceVencProxy connects to its own socket and aborts unless it reads
+    // back its own pid.
+    std::int32_t pid = -1;
+    if (soc->hostFd >= 0) {
+      auto hostPid = rpcsx::host::getSocketPeerProcessId(soc->hostFd);
+      if (auto process = hostPid < 0 ? nullptr
+                                     : orbis::findProcessByHostId(hostPid)) {
+        pid = process->pid;
+      }
+    }
+    if (pid < 0) {
+      return orbis::ErrorCode::NOTCONN;
+    }
+    return orbis::uwrite(orbis::ptr<std::int32_t>(argp), pid);
+  }
+
   case 0xc028697b:
   case 0x8028697b: { // Sony interface control: {ifname[16], cmd, len, buf}
     struct IfControl {
@@ -808,6 +825,20 @@ orbis::ErrorCode socket_recvfrom(orbis::File *file, void *buf,
   return orbis::ErrorCode::NOTSUP;
 }
 
+// select() readiness of a socket with a host descriptor; `events` is
+// FreeBSD's POLLIN (1) / POLLOUT (4).
+static orbis::ErrorCode socket_poll(orbis::File *file, std::uint32_t events,
+                                    orbis::Thread *) {
+  if (file->hostFd < 0) {
+    return orbis::ErrorCode::AGAIN;
+  }
+  if (((events & 1) && rpcsx::host::isReadReady(file->hostFd)) ||
+      ((events & 4) && rpcsx::host::isWriteReady(file->hostFd))) {
+    return {};
+  }
+  return orbis::ErrorCode::AGAIN;
+}
+
 static const orbis::FileOps hostOps = {
     .read = host_read,
     .write = host_write,
@@ -820,6 +851,7 @@ static const orbis::FileOps socketOps = {
     .ioctl = socket_ioctl,
     .read = socket_read,
     .write = socket_write,
+    .poll = socket_poll,
     .bind = socket_bind,
     .listen = socket_listen,
     .accept = socket_accept,

@@ -20,6 +20,10 @@ inline bool interruptProcess(std::int64_t hostPid, int value) {
                     {.sival_int = value}) == 0;
 }
 
+inline bool terminateProcess(std::int64_t hostPid) {
+  return ::kill(static_cast<pid_t>(hostPid), SIGKILL) == 0;
+}
+
 inline std::int64_t currentThreadId() { return ::gettid(); }
 inline std::int64_t currentProcessId() { return ::getpid(); }
 inline ThreadHandle currentThreadHandle() { return pthread_self(); }

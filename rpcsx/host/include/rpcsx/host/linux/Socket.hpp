@@ -57,4 +57,13 @@ inline std::int64_t receiveSocket(int hostFd, void *data, std::size_t size,
                                   int flags) {
   return ::recvfrom(hostFd, data, size, flags, nullptr, nullptr);
 }
+
+inline std::int64_t getSocketPeerProcessId(int hostFd) {
+  ucred credentials{};
+  socklen_t size = sizeof(credentials);
+  if (::getsockopt(hostFd, SOL_SOCKET, SO_PEERCRED, &credentials, &size) != 0) {
+    return -1;
+  }
+  return credentials.pid;
+}
 } // namespace rpcsx::host

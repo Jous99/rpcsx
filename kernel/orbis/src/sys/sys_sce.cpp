@@ -22,6 +22,7 @@
 #include "module/ModuleInfoEx.hpp"
 #include "orbis/time.hpp"
 #include "osem.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "rpcsx/host/Time.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
@@ -1907,8 +1908,22 @@ orbis::SysResult
 orbis::sys_prepare_to_resume_process(Thread *thread /* TODO */) {
   return ErrorCode::NOSYS;
 }
-orbis::SysResult orbis::sys_process_terminate(Thread *thread /* TODO */) {
-  return ErrorCode::NOSYS;
+// SceSysCore ends apps and daemons with it (Kill process): NOSYS made it
+// fail, and ShellUI then showed CE-33021-9 and rebooted.
+orbis::SysResult orbis::sys_process_terminate(Thread *thread, sint pid) {
+  ORBIS_LOG_WARNING(__FUNCTION__, pid);
+  auto process = findProcessById(pid);
+  if (process == nullptr || process->exitStatus.has_value()) {
+    return ErrorCode::SRCH;
+  }
+
+  constexpr sint kSigKill = 9;
+  if (!rpcsx::host::terminateProcess(process->hostPid)) {
+    return ErrorCode::SRCH;
+  }
+  process->exitStatus = kSigKill;
+  process->event.emit(kEvFiltProc, kNoteExit, kSigKill);
+  return {};
 }
 orbis::SysResult orbis::sys_blockpool_open(Thread *thread) {
   if (auto blockpool_open = thread->tproc->ops->blockpool_open) {
