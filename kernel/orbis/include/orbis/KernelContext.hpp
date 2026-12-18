@@ -136,6 +136,9 @@ public:
 
   rx::shared_mutex regMgrMtx;
   kmap<std::uint32_t, std::uint32_t> regMgrInt;
+  // Host file the integer registry is saved to, so settings survive a
+  // restart; empty: not saved.
+  char regMgrSavePath[512]{};
   std::vector<std::tuple<std::uint8_t *, size_t>> dialogs{};
 
   FwType fwType = FwType::Unknown;

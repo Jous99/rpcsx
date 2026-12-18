@@ -1,3 +1,4 @@
+#include <string>
 #include <cstring>
 #include <array>
 #include "orbis/file.hpp"
@@ -250,6 +251,21 @@ orbis::SysResult orbis::sys_regmgr_call(Thread *thread, uint32_t op,
 
     ORBIS_LOG_ERROR(__FUNCTION__, op, id, *(std::uint32_t *)value);
     g_context->regMgrInt[id] = *(std::uint32_t *)value;
+
+    if (g_context->regMgrSavePath[0] != '\0') {
+      // Write a new file and swap it in: a crash mid-write keeps the old one.
+      std::string path = g_context->regMgrSavePath;
+      std::string tmpPath = path + ".tmp";
+      if (auto f = std::fopen(tmpPath.c_str(), "wb")) {
+        for (auto [key, val] : g_context->regMgrInt) {
+          std::uint32_t pair[2] = {key, val};
+          std::fwrite(pair, sizeof(pair), 1, f);
+        }
+        std::fclose(f);
+        std::remove(path.c_str());
+        std::rename(tmpPath.c_str(), path.c_str());
+      }
+    }
     return {};
   }
   if (op == 2) {

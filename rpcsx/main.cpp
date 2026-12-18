@@ -85,6 +85,8 @@ struct StackWriter {
   }
 };
 
+// Host directory given with --fw (the console's root), or empty.
+static std::string gFwHostPath;
 static bool g_traceSyscalls = false;
 static const char *getSyscallName(orbis::Thread *thread, int sysno) {
   auto sysvec = thread->tproc->sysent;
@@ -1242,6 +1244,7 @@ int main(int argc, const char *argv[]) {
       }
 
       vfs::mount("/", createHostIoDevice(argv[argIndex + 1], "/"));
+      gFwHostPath = argv[argIndex + 1];
 
       argIndex += 2;
       continue;
@@ -1574,23 +1577,25 @@ int main(int argc, const char *argv[]) {
   orbis::g_context->regMgrInt[0x73800400] = 0;
   orbis::g_context->regMgrInt[0x73800500] = 0; // enable log
 
-  // user settings
-  orbis::g_context->regMgrInt[0x7800100] = 0;
-  orbis::g_context->regMgrInt[0x7810100] = 0;
-  orbis::g_context->regMgrInt[0x7820100] = 0;
-  orbis::g_context->regMgrInt[0x7830100] = 0;
-  orbis::g_context->regMgrInt[0x7840100] = 0;
-  orbis::g_context->regMgrInt[0x7850100] = 0;
-  orbis::g_context->regMgrInt[0x7860100] = 0;
-  orbis::g_context->regMgrInt[0x7870100] = 0;
-  orbis::g_context->regMgrInt[0x7880100] = 0;
-  orbis::g_context->regMgrInt[0x7890100] = 0;
-  orbis::g_context->regMgrInt[0x78a0100] = 0;
-  orbis::g_context->regMgrInt[0x78b0100] = 0;
-  orbis::g_context->regMgrInt[0x78c0100] = 0;
-  orbis::g_context->regMgrInt[0x78d0100] = 0;
-  orbis::g_context->regMgrInt[0x78e0100] = 0;
-  orbis::g_context->regMgrInt[0x78f0100] = 0;
+  // User ID of each of the 16 user slots; -1 is a free slot, as in a new
+  // console's /system_data/priv/home/user_list.dat. 0 made every slot hold
+  // user 0: the initial setup could not create a user (CE-32911-0).
+  orbis::g_context->regMgrInt[0x7800100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7810100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7820100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7830100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7840100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7850100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7860100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7870100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7880100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x7890100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x78a0100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x78b0100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x78c0100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x78d0100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x78e0100] = 0xffffffff;
+  orbis::g_context->regMgrInt[0x78f0100] = 0xffffffff;
 
   orbis::g_context->regMgrInt[0x2040000] = 0; // do not require initial setup
   orbis::g_context->regMgrInt[0x2800600] = 0; // IDU version
@@ -1602,6 +1607,26 @@ int main(int argc, const char *argv[]) {
   // any other value at boot: it requests a database rebuild, which needs safe
   // mode, so the app database never opens and ShellUI waits for it forever.
   orbis::g_context->regMgrInt[0x7410000] = 0xffffffff;
+
+  // Values the system saved on earlier boots replace the defaults above.
+  if (!gFwHostPath.empty()) {
+    auto path = (std::filesystem::path(gFwHostPath) / "system_data" /
+                 "settings" / "rpcsx-regmgr.bin")
+                    .string();
+    if (path.size() < sizeof(orbis::g_context->regMgrSavePath)) {
+      std::error_code ec;
+      std::filesystem::create_directories(
+          std::filesystem::path(path).parent_path(), ec);
+      std::strcpy(orbis::g_context->regMgrSavePath, path.c_str());
+      if (auto f = std::fopen(path.c_str(), "rb")) {
+        std::uint32_t pair[2];
+        while (std::fread(pair, sizeof(pair), 1, f) == 1) {
+          orbis::g_context->regMgrInt[pair[0]] = pair[1];
+        }
+        std::fclose(f);
+      }
+    }
+  }
 
   if (!isSystem) {
     ipmi::createMiniSysCoreObjects(initProcess);
