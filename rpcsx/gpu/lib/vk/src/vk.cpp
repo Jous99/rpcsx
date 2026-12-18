@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdarg>
+#include "Scheduler.hpp"
 #include <cstdio>
 #include <rx/die.hpp>
 #include <vulkan/vulkan_core.h>
@@ -1010,4 +1011,46 @@ void vk::DestroyDebugUtilsMessengerEXT(
       instance, "vkDestroyDebugUtilsMessengerEXT");
 
   return fn(instance, messenger, pAllocator);
+}
+
+#include "Scheduler.hpp"
+#include <cstdio>
+#include <cstdlib>
+#include <map>
+#include <mutex>
+#include <string>
+
+bool vk::gpuWaitProfileEnabled() {
+  static const bool enabled = std::getenv("RPCSX_DEBUG_GPU_WAITS") != nullptr;
+  return enabled;
+}
+
+void vk::gpuWaitProfileRecord(const std::source_location &location,
+                              std::chrono::steady_clock::duration took) {
+  struct Entry {
+    std::uint64_t count = 0;
+    double ms = 0;
+  };
+  static std::mutex mutex;
+  static std::map<std::string, Entry> entries;
+  static auto windowStart = std::chrono::steady_clock::now();
+
+  std::lock_guard lock(mutex);
+  auto &entry = entries[std::string(location.file_name()) + ":" +
+                        std::to_string(location.line())];
+  ++entry.count;
+  entry.ms += std::chrono::duration<double, std::milli>(took).count();
+
+  auto now = std::chrono::steady_clock::now();
+  if (now - windowStart < std::chrono::seconds(5)) {
+    return;
+  }
+  double window = std::chrono::duration<double, std::milli>(now - windowStart).count();
+  std::fprintf(stderr, "[gpuwait] last %.0f ms:\n", window);
+  for (auto &[where, e] : entries) {
+    std::fprintf(stderr, "[gpuwait]   %-60s x%-6llu %8.1f ms\n", where.c_str(),
+                 (unsigned long long)e.count, e.ms);
+  }
+  entries.clear();
+  windowStart = now;
 }

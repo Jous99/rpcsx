@@ -574,6 +574,14 @@ public:
 
   void trackWrite(rx::AddressRange range, TagId tagId, bool lockMemory);
 
+  // Write-backs of image buffers are submitted without waiting; the guest can
+  // only observe them after an EOP / RELEASE_MEM, so the GPU thread waits for
+  // them there (once per signal instead of once per tag release).
+  void deferFlushWait(Scheduler &scheduler,
+                      std::vector<std::shared_ptr<Entry>> resources);
+  void waitDeferredFlushes();
+  static bool syncFlushesAtEop();
+
   [[nodiscard]] bool isInSync(rx::AddressRange range, TagId expTagId) {
     auto syncIt = mSyncTable.queryArea(range.beginAddress());
     return syncIt != mSyncTable.end() && syncIt.range().contains(range) &&
@@ -619,6 +627,10 @@ private:
 
   std::shared_ptr<Entry> mFrameBuffers[10];
   std::mutex mResourcesMtx;
+
+  std::mutex mDeferredFlushMtx;
+  std::vector<Scheduler *> mDeferredFlushSchedulers;
+  std::vector<std::shared_ptr<Entry>> mDeferredFlushResources;
 
   rx::MemoryTableWithPayload<std::shared_ptr<Entry>>
       mTables[static_cast<std::size_t>(EntryType::Count)];

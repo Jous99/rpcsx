@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
 #include <span>
@@ -330,6 +331,33 @@ public:
     assert(mMemory.getHandle() == nullptr);
     auto properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    // With Resizable BAR the GPU exposes VRAM the CPU can map. Shaders and
+    // tiling passes read these buffers constantly, and over PCIe from system
+    // RAM that kept the GPU 98% busy on stalls. RPCSX_GPU_REBAR=0 opts out.
+    auto rebarProperties = properties | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    auto rebarEnv = std::getenv("RPCSX_GPU_REBAR");
+    bool useRebar = rebarEnv == nullptr || rebarEnv[0] != '0';
+    if (useRebar) {
+      auto &memoryProperties = context->physicalMemoryProperties;
+      bool found = false;
+      for (std::uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+        auto &type = memoryProperties.memoryTypes[i];
+        if ((type.propertyFlags & rebarProperties) == rebarProperties &&
+            memoryProperties.memoryHeaps[type.heapIndex].size >= size * 2) {
+          found = true;
+          break;
+        }
+      }
+      if (found) {
+        properties = rebarProperties;
+      }
+    }
+    std::fprintf(stderr, "vk: host-visible pool in %s memory\n",
+                 (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+                     ? "device-local (Resizable BAR)"
+                     : "system");
+
     auto memory = DeviceMemory::Allocate(size, ~0, properties);
 
     void *data = nullptr;
