@@ -198,6 +198,16 @@ void handleInterrupt(orbis::Thread *thread, int guestSignal,
                      rpcsx::host::NativeContext *guestContext) {
   bool inGuestCode = guestContext != nullptr;
 
+  // thread->unblock() saves thread->context for sys_thr_get_ucontext, and
+  // signal handlers start from it: it must be the interrupted guest context.
+  // Outside a syscall it is stale, and Mono's GC, given the same wrong
+  // context on every try, kept suspending and resuming a thread forever:
+  // ShellUI froze after the language was picked.
+  auto prevContext = thread->context;
+  if (inGuestCode) {
+    thread->context = guestContext;
+  }
+
   if (guestSignal == -1) {
     if (inGuestCode) {
       thread->unblock();
@@ -262,6 +272,8 @@ void handleInterrupt(orbis::Thread *thread, int guestSignal,
       thread->interruptedMtx.notify_one();
     }
   }
+
+  thread->context = prevContext;
 }
 
 // Handles the interrupts that waited. With `returning`, the thread is
