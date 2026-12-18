@@ -298,10 +298,13 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
             if (note.enabled && note.triggered) {
               result.push_back(note.event);
 
-              if (note.event.filter == kEvFiltDisplay) {
-                note.triggered = false;
-              } else if (note.event.filter == kEvFiltGraphicsCore &&
-                         note.event.ident != 0x84) {
+              // Display and graphics core events are edge triggered (the
+              // 0x84 clock event is re-armed every vblank by the GPU), and so
+              // is any note registered with EV_CLEAR, as in FreeBSD. Leaving
+              // them triggered made every kevent() return at once and spin.
+              if (note.event.filter == kEvFiltDisplay ||
+                  note.event.filter == kEvFiltGraphicsCore ||
+                  (note.event.flags & kEvClear)) {
                 note.triggered = false;
               }
 
