@@ -64,6 +64,17 @@ inline std::int64_t writeFile(int hostFd, const void *data, std::size_t size,
 
 inline bool truncateFile(int hostFd, std::uint64_t size);
 
+// POSIX record locks, which the guest's SQLite relies on between processes.
+// `type` is 0 (unlock), 1 (shared) or 2 (exclusive); `length` 0 means to the
+// end of the file. A new lock replaces this descriptor's locks on the range.
+// Never waits: returns false with errno EAGAIN when another process holds a
+// conflicting lock.
+inline bool lockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                     int type);
+// Whether lockFile() would succeed, ignoring this descriptor's own locks.
+inline bool canLockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                        int type);
+
 // Creates the zero-filled memory object at `path` that guest memory, direct
 // memory and similar areas are mapped from with mapFile(). It is a file of
 // `size` bytes on Linux and a paging-file section on Windows, so it only

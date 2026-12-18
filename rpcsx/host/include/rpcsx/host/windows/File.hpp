@@ -18,6 +18,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <winioctl.h>
 
 namespace rpcsx::host {
@@ -418,7 +419,24 @@ inline int openFile(const char *path, unsigned flags, unsigned mode) {
   return fd;
 }
 
+namespace detail {
+// Windows locks belong to a handle and do not replace each other as POSIX
+// ones do, so each descriptor's locks are tracked to emulate that.
+struct FileLock {
+  std::uint64_t begin;
+  std::uint64_t end;
+  int type;
+};
+inline std::mutex fileLockMutex;
+inline std::unordered_map<int, std::vector<FileLock>> fileLocks;
+} // namespace detail
+
 inline bool closeFile(int hostFd) {
+  {
+    // Closing the handle releases its locks.
+    std::lock_guard guard(detail::fileLockMutex);
+    detail::fileLocks.erase(hostFd);
+  }
   if (hostFd >= detail::kSharedMemoryFdBase) {
     std::lock_guard lock(detail::sharedMemoryMutex);
     auto it = detail::sharedMemories.find(hostFd);
@@ -856,6 +874,117 @@ inline bool adoptInheritedFd(void *parentProcess, const InheritedFd &entry) {
       return false;
     }
   }
+  return true;
+}
+namespace detail {
+inline bool lockRange(HANDLE handle, std::uint64_t begin, std::uint64_t end,
+                      int type) {
+  OVERLAPPED overlapped{};
+  overlapped.Offset = static_cast<DWORD>(begin);
+  overlapped.OffsetHigh = static_cast<DWORD>(begin >> 32);
+  auto size = end - begin;
+  DWORD flags = LOCKFILE_FAIL_IMMEDIATELY |
+                (type == 2 ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+  return LockFileEx(handle, flags, 0, static_cast<DWORD>(size),
+                    static_cast<DWORD>(size >> 32), &overlapped);
+}
+
+inline void unlockRange(HANDLE handle, std::uint64_t begin,
+                        std::uint64_t end) {
+  OVERLAPPED overlapped{};
+  overlapped.Offset = static_cast<DWORD>(begin);
+  overlapped.OffsetHigh = static_cast<DWORD>(begin >> 32);
+  auto size = end - begin;
+  UnlockFileEx(handle, 0, static_cast<DWORD>(size),
+               static_cast<DWORD>(size >> 32), &overlapped);
+}
+
+inline std::uint64_t lockEnd(std::uint64_t offset, std::uint64_t length) {
+  // Windows cannot lock the very last byte offset; POSIX "to the end".
+  constexpr std::uint64_t kMax = ~std::uint64_t(0) >> 1;
+  return length == 0 || length > kMax - offset ? kMax : offset + length;
+}
+} // namespace detail
+
+inline bool lockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                     int type) {
+  HANDLE handle = detail::osHandle(hostFd);
+  if (handle == INVALID_HANDLE_VALUE) {
+    errno = EBADF;
+    return false;
+  }
+
+  auto begin = offset;
+  auto end = detail::lockEnd(offset, length);
+  std::lock_guard guard(detail::fileLockMutex);
+  auto &held = detail::fileLocks[hostFd];
+
+  // Release this descriptor's locks on the range, keeping the parts outside.
+  std::vector<detail::FileLock> removed;
+  std::vector<detail::FileLock> kept;
+  for (auto &lock : held) {
+    if (lock.end <= begin || lock.begin >= end) {
+      kept.push_back(lock);
+      continue;
+    }
+    detail::unlockRange(handle, lock.begin, lock.end);
+    removed.push_back(lock);
+    if (lock.begin < begin &&
+        detail::lockRange(handle, lock.begin, begin, lock.type)) {
+      kept.push_back({lock.begin, begin, lock.type});
+    }
+    if (lock.end > end && detail::lockRange(handle, end, lock.end, lock.type)) {
+      kept.push_back({end, lock.end, lock.type});
+    }
+  }
+
+  if (type != 0 && !detail::lockRange(handle, begin, end, type)) {
+    // Put back what was held on the range, as a failed F_SETLK changes
+    // nothing.
+    for (auto &lock : removed) {
+      auto partBegin = std::max(lock.begin, begin);
+      auto partEnd = std::min(lock.end, end);
+      if (detail::lockRange(handle, partBegin, partEnd, lock.type)) {
+        kept.push_back({partBegin, partEnd, lock.type});
+      }
+    }
+    held = std::move(kept);
+    errno = EAGAIN;
+    return false;
+  }
+
+  if (type != 0) {
+    kept.push_back({begin, end, type});
+  }
+  held = std::move(kept);
+  return true;
+}
+
+inline bool canLockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                        int type) {
+  HANDLE handle = detail::osHandle(hostFd);
+  if (handle == INVALID_HANDLE_VALUE || type == 0) {
+    return true;
+  }
+
+  auto begin = offset;
+  auto end = detail::lockEnd(offset, length);
+  std::lock_guard guard(detail::fileLockMutex);
+  if (auto it = detail::fileLocks.find(hostFd); it != detail::fileLocks.end()) {
+    for (auto &lock : it->second) {
+      if (lock.begin < end && lock.end > begin) {
+        // shortcut: a range this descriptor locks counts as free, without
+        // checking other processes on it; SQLite only asks about ranges it
+        // does not hold.
+        return true;
+      }
+    }
+  }
+
+  if (!detail::lockRange(handle, begin, end, type)) {
+    return false;
+  }
+  detail::unlockRange(handle, begin, end);
   return true;
 }
 } // namespace rpcsx::host
