@@ -98,14 +98,14 @@ if((LINUX OR WIN32) AND WITH_PS4)
     )
   elseif(WIN32)
     target_sources(rpcsx PRIVATE
-      audio/NullHostAudioDevice.cpp
+      audio/WasapiDevice.cpp
       host/windows/backtrace.cpp
       host/windows/entry.cpp
       host/windows/signals.cpp
       host/windows/thread.cpp
     )
     # Stack traces name host frames with DbgHelp.
-    target_link_libraries(rpcsx PRIVATE dbghelp ws2_32)
+    target_link_libraries(rpcsx PRIVATE dbghelp ws2_32 ole32 winmm)
     # Reserves guest memory before the C runtime starts (see entry.cpp).
     target_link_options(rpcsx PRIVATE "LINKER:/ENTRY:rpcsxEntry")
     # Guest syscalls run on the host stack of their thread (see

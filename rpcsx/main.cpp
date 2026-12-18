@@ -57,6 +57,11 @@
 #include <cstdint>
 #include <filesystem>
 
+#ifdef _WIN32
+#include <windows.h>
+#include <timeapi.h>
+#endif
+
 #include "fault.hpp"
 
 struct StackWriter {
@@ -1159,6 +1164,10 @@ int main(int argc, const char *argv[]) {
   std::setvbuf(stdout, nullptr, _IONBF, 0);
   // Report crashes from the start; Linux installs its handlers later.
   setupSigHandlers();
+  // Guest sleeps and waits of a few milliseconds (audio periods, frame
+  // pacing) otherwise last a whole 15.6 ms scheduler tick. Every guest
+  // process is its own host process, so each one asks.
+  timeBeginPeriod(1);
 #endif
   applyLogLevelFromEnv();
 #ifdef _WIN32
