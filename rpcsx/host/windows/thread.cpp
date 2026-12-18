@@ -488,6 +488,20 @@ LONG CALLBACK handleGuestException(EXCEPTION_POINTERS *exception) {
   auto record = exception->ExceptionRecord;
   auto &cpu = *exception->ContextRecord;
 
+  // An interrupter can suspend the thread while the kernel is already
+  // dispatching its syscall's ud2, and move it to interruptEntry: the
+  // exception then arrives with the new context. Let it run the interrupt;
+  // it returns to the ud2, which raises the syscall again. Before, ShellUI
+  // died here during the initial setup (Mono suspends threads all the time).
+  // The exception address is then either the ud2 or interruptEntry itself.
+  if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
+      cpu.Rip == reinterpret_cast<std::uintptr_t>(&interruptEntry) &&
+      tHostState != nullptr &&
+      tHostState->savedContext.cpu.Rip < orbis::kMaxAddress &&
+      isPatchedSyscall(tHostState->savedContext.cpu.Rip)) {
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
+
   if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION ||
       cpu.Rip >= orbis::kMaxAddress || orbis::g_currentThread == nullptr ||
       tHostState == nullptr || !isPatchedSyscall(cpu.Rip)) {
