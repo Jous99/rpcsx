@@ -1009,6 +1009,18 @@ orbis::sysIpmiClientInvokeSyncMethod(Thread *thread, ptr<uint> result, uint kid,
                     response.data.size(), _params.numOutData);
   }
 
+  // AutoMounter's external drive list (0x30022) comes back as 16 entries
+  // and a count; ShellUI's checkExternalHdd keeps room for only a few on its
+  // stack and smashed its canary. Copy just the `count` entries.
+  if (server->name == "SceAutoMounterIpc" && _params.method == 0x30022 &&
+      response.data.size() == 2 && response.data[1].size() >= 4) {
+    uint count;
+    std::memcpy(&count, response.data[1].data(), sizeof(count));
+    if (std::size_t(count) * 4 < response.data[0].size()) {
+      response.data[0].resize(std::size_t(count) * 4);
+    }
+  }
+
   for (std::size_t i = 0; i < response.data.size(); ++i) {
     if (response.data.size() > _params.numOutData) {
       ORBIS_LOG_ERROR(__FUNCTION__, "too many responses", response.data.size(),

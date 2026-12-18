@@ -78,7 +78,12 @@ orbis::SysResult orbis::sys_getrlimit(Thread *thread, uint which,
     break;
   }
   case 3: { // stack
-    break;
+    // FreeBSD's amd64 defaults. Mono caps every managed thread's stack at
+    // this hard limit: 4096 gave ShellUI's job threads 16 KiB stacks, and
+    // the user list query overflowed one after the initial setup.
+    rlp->softLimit = 8 * 1024 * 1024;
+    rlp->hardLimit = 512 * 1024 * 1024;
+    return {};
   }
   case 4: { // core
     break;
