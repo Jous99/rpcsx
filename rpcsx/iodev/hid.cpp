@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "gpu/DeviceCtl.hpp"
 #include "orbis/IoDevice.hpp"
 #include "orbis/KernelAllocator.hpp"
@@ -27,6 +28,14 @@ struct PadState {
 
 static orbis::ErrorCode hid_ioctl(orbis::File *file, std::uint64_t request,
                                   void *argp, orbis::Thread *thread) {
+  if (std::getenv("RPCSX_TRACE_HID")) {
+    auto words = static_cast<std::uint32_t *>(argp);
+    std::size_t size = (request >> 16) & 0x1fff;
+    ORBIS_LOG_ERROR("hid trace", request, size, size > 0 ? words[0] : 0,
+                    size > 4 ? words[1] : 0, size > 8 ? words[2] : 0,
+                    size > 12 ? words[3] : 0);
+  }
+
   switch (request) {
   case 0x800c4802:
     ORBIS_LOG_FATAL("hid ioctl", request);
