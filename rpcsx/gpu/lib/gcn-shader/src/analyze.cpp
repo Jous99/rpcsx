@@ -4,6 +4,10 @@
 #include "rx/die.hpp"
 #include "spv.hpp"
 #include <algorithm>
+#include <climits>
+#include <cstdint>
+#include <map>
+#include <set>
 #include <iostream>
 
 using namespace shader;
@@ -744,6 +748,94 @@ public:
 private:
   MemorySSA memSSA;
 
+  // Scope::findVarDef scans the scope backwards from its end, which made big
+  // shaders quadratic (2.5 s for one ShellUI shader, enough for the guest's
+  // 2 s GPU timeout). While building, defs and barriers are only appended
+  // and phis only prepended, so the latest matching def is tracked here.
+  struct ScopeDefs {
+    std::map<ir::memssa::Var, std::pair<std::int64_t, ir::memssa::Def>> defs;
+    std::pair<std::int64_t, ir::memssa::Def> barrier{INT64_MIN, nullptr};
+    std::int64_t nextOrder = 1;
+    std::int64_t nextPhiOrder = -1;
+  };
+  std::map<ir::memssa::Scope, ScopeDefs> scopeDefs;
+  std::map<ir::memssa::Var, std::vector<ir::memssa::Var>> matchLists;
+
+  // The components Scope::findVarDef also accepts as a definition of `var`.
+  const std::vector<ir::memssa::Var> &getMatchList(ir::memssa::Var var) {
+    auto [it, inserted] = matchLists.try_emplace(var);
+    if (!inserted) {
+      return it->second;
+    }
+
+    std::set<ir::memssa::Var> result;
+    std::vector<ir::memssa::Var> workList{var};
+    while (!workList.empty()) {
+      auto current = workList.back();
+      workList.pop_back();
+
+      for (auto &comp : current.getOperands()) {
+        auto compVar = comp.getAsValue().staticCast<ir::memssa::Var>();
+        result.insert(compVar);
+
+        if (compVar.getOperandCount() > 1) {
+          workList.push_back(compVar);
+        } else if (compVar.getOperandCount() == 1) {
+          result.insert(
+              compVar.getOperand(0).getAsValue().staticCast<ir::memssa::Var>());
+        }
+      }
+    }
+
+    result.erase(var);
+    it->second.assign(result.begin(), result.end());
+    return it->second;
+  }
+
+  void recordDef(ir::memssa::Scope scope, ir::memssa::Var var,
+                 ir::memssa::Def def, bool prepended) {
+    auto &entry = scopeDefs[scope];
+    auto order = prepended ? entry.nextPhiOrder-- : entry.nextOrder++;
+    auto &slot = entry.defs[var];
+    if (slot.second == nullptr || slot.first < order) {
+      slot = {order, def};
+    }
+  }
+
+  void recordBarrier(ir::memssa::Scope scope, ir::memssa::Def barrier) {
+    auto &entry = scopeDefs[scope];
+    entry.barrier = {entry.nextOrder++, barrier};
+  }
+
+  ir::memssa::Def findVarDef(ir::memssa::Scope scope, ir::memssa::Var var) {
+    auto it = scopeDefs.find(scope);
+    if (it == scopeDefs.end()) {
+      return {};
+    }
+
+    auto &entry = it->second;
+    auto best = entry.barrier;
+    auto consider = [&](ir::memssa::Var candidate) {
+      if (auto defIt = entry.defs.find(candidate); defIt != entry.defs.end()) {
+        if (best.second == nullptr || defIt->second.first > best.first) {
+          best = defIt->second;
+        }
+      }
+    };
+
+    consider(var);
+    for (auto component : getMatchList(var)) {
+      consider(component);
+    }
+    return best.second;
+  }
+
+  ir::memssa::Phi createPhi(ir::memssa::Scope scope, ir::memssa::Var var) {
+    auto phi = IRBuilder::createPrepend(memSSA.context, scope).createPhi(var);
+    recordDef(scope, var, phi, true);
+    return phi;
+  }
+
   ir::memssa::Var getOrCreateVarImpl(ir::Value variable) {
     rx::dieIf(variable != ir::spv::OpVariable,
               "memssa-builder: getVar: unexpected variable type");
@@ -828,21 +920,20 @@ public:
 
     auto var = getOrCreateVar(pointer, searchType);
 
-    if (auto varDef = scope.findVarDef(var)) {
+    if (auto varDef = findVarDef(scope, var)) {
       return varDef;
     }
 
-    return IRBuilder::createPrepend(memSSA.context, scope).createPhi(var);
+    return createPhi(scope, var);
   }
 
   std::pair<ir::memssa::Def, bool> getOrCreateVarDef(ir::memssa::Scope scope,
                                                      ir::memssa::Var var) {
-    if (auto varDef = scope.findVarDef(var)) {
+    if (auto varDef = findVarDef(scope, var)) {
       return {varDef, false};
     }
 
-    return {IRBuilder::createPrepend(memSSA.context, scope).createPhi(var),
-            true};
+    return {createPhi(scope, var), true};
   }
 
   void createVarAccess(ir::Instruction inst, ir::memssa::Scope scope,
@@ -853,7 +944,8 @@ public:
     }
 
     if ((access & Access::Write) == Access::Write) {
-      IRBuilder::createAppend(getContext(), scope).createDef(inst, var);
+      auto def = IRBuilder::createAppend(getContext(), scope).createDef(inst, var);
+      recordDef(scope, var, def, false);
     }
   }
 
@@ -915,6 +1007,7 @@ MemorySSA MemorySSABuilder::build(CFG &cfg, auto &&handleInst) {
                                          inst.getKind() != ir::Kind::AmdGpu)) {
         auto barrier =
             IRBuilder::createAppend(memSSA.context, scope).createBarrier(inst);
+        recordBarrier(scope, barrier);
         barriers.push_back(barrier);
       }
     }
