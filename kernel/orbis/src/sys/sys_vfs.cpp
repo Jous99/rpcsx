@@ -15,11 +15,35 @@ orbis::SysResult orbis::sys_quotactl(Thread *thread, ptr<char> path, sint cmd,
 
 namespace orbis {
 struct statfs {
-  char pad[0x118];
+  uint32_t f_version;
+  uint32_t f_type;
+  uint64_t f_flags;
+  uint64_t f_bsize;
+  uint64_t f_iosize;
+  uint64_t f_blocks;
+  uint64_t f_bfree;
+  int64_t f_bavail;
+  uint64_t f_files;
+  int64_t f_ffree;
+  char pad[0x118 - 0x48];
   char f_fstypename[16];  /* filesystem type name */
   char f_mntfromname[88]; /* mounted filesystem */
   char f_mntonname[88];   /* directory	on which mounted */
 };
+
+// A 1 TB disk with 900 GB free. The sizes were left as whatever the guest
+// buffer held, mostly 0: ShellUI warned that less than 1 GB was free.
+static void fillDiskSize(statfs &buf) {
+  constexpr uint64_t kBlockSize = 0x8000;
+  buf.f_version = 0x20030518; // STATFS_VERSION
+  buf.f_bsize = kBlockSize;
+  buf.f_iosize = kBlockSize;
+  buf.f_blocks = 1000ull * 1000 * 1000 * 1000 / kBlockSize;
+  buf.f_bfree = 900ull * 1000 * 1000 * 1000 / kBlockSize;
+  buf.f_bavail = static_cast<int64_t>(buf.f_bfree);
+  buf.f_files = 1u << 24;
+  buf.f_ffree = 1u << 24;
+}
 } // namespace orbis
 
 orbis::SysResult orbis::sys_statfs(Thread *thread, ptr<char> path,
@@ -29,6 +53,7 @@ orbis::SysResult orbis::sys_statfs(Thread *thread, ptr<char> path,
     return {};
   }
 
+  fillDiskSize(*buf);
   std::strncpy(buf->f_fstypename, "unionfs", sizeof(buf->f_fstypename));
   std::strncpy(buf->f_mntfromname, "/dev/super-hdd",
                sizeof(buf->f_mntfromname));
@@ -44,6 +69,7 @@ orbis::SysResult orbis::sys_fstatfs(Thread *thread, sint fd,
     return {};
   }
 
+  fillDiskSize(*buf);
   std::strncpy(buf->f_fstypename, "unionfs", sizeof(buf->f_fstypename));
   std::strncpy(buf->f_mntfromname, "/dev/super-hdd",
                sizeof(buf->f_mntfromname));
