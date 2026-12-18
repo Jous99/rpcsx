@@ -978,6 +978,8 @@ struct CachedImageBuffer : Cache::Entry {
 
     hasDelayedFlush = false;
 
+    // getSubresource expects a range inside this entry.
+    range = range.intersection(addressRange);
     auto subresourceRange = getSubresource(range);
     auto beginOffset =
         info.getSubresourceInfo(subresourceRange.baseMipLevel).tiledOffset;
@@ -1168,7 +1170,7 @@ struct CachedImage : Cache::Entry {
     hasDelayedFlush = false;
 
     auto imageBuffer = tag.getImageBuffer(imageBufferKey, Access::Write);
-    write(scheduler, imageBuffer, range);
+    write(scheduler, imageBuffer, range.intersection(addressRange));
     return true;
   }
 

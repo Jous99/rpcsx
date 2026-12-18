@@ -29,6 +29,8 @@ struct Config {
   uint32_t bitsPerElement;
   uint32_t tiledSurfaceSize;
   uint32_t linearSurfaceSize;
+  uint32_t gridWidth;
+  uint32_t gridHeight;
 };
 
 struct TilerShader {
@@ -164,10 +166,12 @@ void amdgpu::GpuTiler::detile(
     break;
   }
 
+  config.gridWidth = subresource.linearWidth;
+  config.gridHeight = subresource.linearHeight;
   vkCmdPushConstants(commandBuffer, mImpl->pipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(config), &config);
-  vkCmdDispatch(commandBuffer, subresource.linearWidth,
-                subresource.linearHeight, groupCountZ);
+  vkCmdDispatch(commandBuffer, (subresource.linearWidth + 7) / 8,
+                (subresource.linearHeight + 7) / 8, groupCountZ);
 }
 
 void amdgpu::GpuTiler::tile(
@@ -235,9 +239,11 @@ void amdgpu::GpuTiler::tile(
     break;
   }
 
+  config.gridWidth = subresource.linearWidth;
+  config.gridHeight = subresource.linearHeight;
   vkCmdPushConstants(commandBuffer, mImpl->pipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(config), &config);
 
-  vkCmdDispatch(commandBuffer, subresource.linearWidth,
-                subresource.linearHeight, groupCountZ);
+  vkCmdDispatch(commandBuffer, (subresource.linearWidth + 7) / 8,
+                (subresource.linearHeight + 7) / 8, groupCountZ);
 }
