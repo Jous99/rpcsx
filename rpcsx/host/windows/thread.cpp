@@ -24,6 +24,7 @@
 //   interruptEntry(), which does what the SIGUSR1 handler does on Linux.
 //   Otherwise the interrupt waits until the thread reaches such a point.
 
+#include <algorithm>
 #include "thread.hpp"
 #include "backtrace.hpp"
 #include "orbis-config.hpp"
@@ -814,6 +815,27 @@ bool rx::thread::redirectGuestCrash(void *contextRecord,
   return true;
 }
 
+// Workaround. When the user logs in, ShellUI's SoundScriptManager
+// (Sce.PlayStation.PUI.dll) stops and waits up to 10 s for its sounds to
+// end, then throws TimeoutException and ShellUI dies. Under emulation the
+// looping music that starts at login never reports that it stopped (its
+// libScePsm stream starves). Wait 2 s at most, then let the thread end
+// instead of throwing. Remove once the stream itself is fixed.
+static void patchSoundScriptDrain(std::uint8_t *begin, std::uint8_t *end) {
+  // inc ebx; cmp ebx, 100; ja <throw>; mov rdi, r14; call
+  static constexpr std::uint8_t kDrainLoop[] = {0xff, 0xc3, 0x83, 0xfb, 0x64,
+                                                0x77, 0x3b, 0x4c, 0x89, 0xf7,
+                                                0xe8};
+  auto it = std::search(begin, end, std::begin(kDrainLoop),
+                        std::end(kDrainLoop));
+  if (it == end) {
+    return;
+  }
+  it[4] = 20;   // cmp ebx, 20: 20 sleeps of 100 ms
+  it[6] = 0x30; // ja <return> instead of ja <throw>
+  std::fprintf(stderr, "linker: SoundScriptManager drain timeout patched\n");
+}
+
 void rx::thread::patchGuestCode(void *code, std::size_t size, void *patchSpace,
                                 std::size_t patchSpaceSize) {
   auto begin = static_cast<std::uint8_t *>(code);
@@ -822,6 +844,7 @@ void rx::thread::patchGuestCode(void *code, std::size_t size, void *patchSpace,
 
   auto syscalls = patchSyscalls(begin, end);
   auto tls = patchTlsReads(begin, end, stubs, stubs + patchSpaceSize);
+  patchSoundScriptDrain(begin, end);
 
   std::fprintf(stderr,
                "linker: %p-%p: %zu syscalls, %zu TLS reads rewritten, %zu "

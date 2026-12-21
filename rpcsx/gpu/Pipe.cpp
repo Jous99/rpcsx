@@ -981,7 +981,8 @@ void GraphicsPipe::processRing(Ring &ring) {
       continue;
     }
 
-    {
+    static std::atomic<int> reports = 0;
+    if (header != 0 && reports.fetch_add(1) < 5) {
       // Dump the surrounding ring contents so a misparsed stream can be told
       // apart from a genuine packet type that is not emulated yet.
       using Ptr = volatile std::uint32_t *;
@@ -1002,18 +1003,20 @@ void GraphicsPipe::processRing(Ring &ring) {
                      it - ring.rptr, dw, name ? "  type3 " : "",
                      name ? name : "");
       }
+
+      std::println(stderr,
+                   "unexpected pm4 packet type {}, ring {}, header {:#x}, rptr "
+                   "{}, wptr {}, base {}: skipping to the next packet",
+                   type, ring.indirectLevel, header, (void *)ring.rptr,
+                   (void *)ring.wptr, ring.base);
     }
 
-    // A command stream that misparses here is corrupt or misaligned (seen
-    // intermittently on the system UI); aborting killed the whole emulator.
-    // Drop the rest of this ring instead and keep going.
-    std::println(stderr,
-                 "unexpected pm4 packet type {}, ring {}, header {:#x}, rptr {}, "
-                 "wptr {}, base {}: skipping the rest of this ring",
-                 type, ring.indirectLevel, header, (void *)ring.rptr,
-                 (void *)ring.wptr, ring.base);
-    ring.rptr = ring.wptr;
-    return;
+    // The system UI's command buffers sometimes hold stale dwords between
+    // packets (a reused buffer the guest is refilling). Dropping the rest of
+    // the ring lost its fences and froze the menu, and aborting killed the
+    // emulator: step over them one dword at a time until a packet starts.
+    ++ring.rptr;
+    continue;
   }
 }
 

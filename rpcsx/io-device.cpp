@@ -975,7 +975,7 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
   }
 
   if (flags != 0) {
-    ORBIS_LOG_ERROR("host_open: ***ERROR*** Unhandled open flags", flags);
+    ORBIS_LOG_NOTICE("host_open: unhandled open flags", flags);
   }
 
   auto openPath = std::filesystem::path(realPath);
@@ -1013,7 +1013,12 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
     }
   }
   if (hostFd < 0) {
-    ORBIS_LOG_ERROR("host_open failed", path, realPath.c_str(), error);
+    // A missing file is a normal answer (SQLite looks for journals often).
+    if (error == orbis::ErrorCode::NOENT) {
+      ORBIS_LOG_NOTICE("host_open failed", path, realPath.c_str(), error);
+    } else {
+      ORBIS_LOG_ERROR("host_open failed", path, realPath.c_str(), error);
+    }
     return error;
   }
 

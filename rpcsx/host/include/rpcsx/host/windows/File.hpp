@@ -6,6 +6,7 @@
 // standard streams (0, 1, 2) work as they do on Linux. Files are opened with
 // full sharing so they can be renamed or deleted while open, as on POSIX.
 
+#include <map>
 #include "rpcsx/host/windows/Windows.hpp"
 #include "rx/mem.hpp"
 #include <winsock2.h>
@@ -421,22 +422,24 @@ inline int openFile(const char *path, unsigned flags, unsigned mode) {
 
 namespace detail {
 // Windows locks belong to a handle and do not replace each other as POSIX
-// ones do, so each descriptor's locks are tracked to emulate that.
+// ones do. POSIX locks belong to the process and file: two descriptors of one
+// file never conflict (SQLite opens one database twice in a process). So the
+// locks of each file are taken through one handle of its own and tracked to
+// emulate that.
 struct FileLock {
   std::uint64_t begin;
   std::uint64_t end;
   int type;
 };
+struct LockedFile {
+  HANDLE owner = nullptr;
+  std::vector<FileLock> held;
+};
 inline std::mutex fileLockMutex;
-inline std::unordered_map<int, std::vector<FileLock>> fileLocks;
+inline std::map<std::pair<std::uint64_t, std::uint64_t>, LockedFile> fileLocks;
 } // namespace detail
 
 inline bool closeFile(int hostFd) {
-  {
-    // Closing the handle releases its locks.
-    std::lock_guard guard(detail::fileLockMutex);
-    detail::fileLocks.erase(hostFd);
-  }
   if (hostFd >= detail::kSharedMemoryFdBase) {
     std::lock_guard lock(detail::sharedMemoryMutex);
     auto it = detail::sharedMemories.find(hostFd);
@@ -906,20 +909,44 @@ inline std::uint64_t lockEnd(std::uint64_t offset, std::uint64_t length) {
 }
 } // namespace detail
 
+namespace detail {
+// The lock state of hostFd's file, or nullptr with errno set. Call with
+// fileLockMutex held.
+inline LockedFile *lockedFile(int hostFd) {
+  HANDLE handle = osHandle(hostFd);
+  BY_HANDLE_FILE_INFORMATION info;
+  if (handle == INVALID_HANDLE_VALUE ||
+      !GetFileInformationByHandle(handle, &info)) {
+    errno = EBADF;
+    return nullptr;
+  }
+  auto &file = fileLocks[{info.dwVolumeSerialNumber,
+                          (std::uint64_t(info.nFileIndexHigh) << 32) |
+                              info.nFileIndexLow}];
+  if (file.owner == nullptr &&
+      !DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(),
+                       &file.owner, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    file.owner = nullptr;
+    errno = EBADF;
+    return nullptr;
+  }
+  return &file;
+}
+} // namespace detail
+
 inline bool lockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
                      int type) {
-  HANDLE handle = detail::osHandle(hostFd);
-  if (handle == INVALID_HANDLE_VALUE) {
-    errno = EBADF;
-    return false;
-  }
-
   auto begin = offset;
   auto end = detail::lockEnd(offset, length);
   std::lock_guard guard(detail::fileLockMutex);
-  auto &held = detail::fileLocks[hostFd];
+  auto file = detail::lockedFile(hostFd);
+  if (file == nullptr) {
+    return false;
+  }
+  HANDLE handle = file->owner;
+  auto &held = file->held;
 
-  // Release this descriptor's locks on the range, keeping the parts outside.
+  // Release this process's locks on the range, keeping the parts outside.
   std::vector<detail::FileLock> removed;
   std::vector<detail::FileLock> kept;
   for (auto &lock : held) {
@@ -962,29 +989,30 @@ inline bool lockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
 
 inline bool canLockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
                         int type) {
-  HANDLE handle = detail::osHandle(hostFd);
-  if (handle == INVALID_HANDLE_VALUE || type == 0) {
+  if (type == 0) {
     return true;
   }
 
   auto begin = offset;
   auto end = detail::lockEnd(offset, length);
   std::lock_guard guard(detail::fileLockMutex);
-  if (auto it = detail::fileLocks.find(hostFd); it != detail::fileLocks.end()) {
-    for (auto &lock : it->second) {
-      if (lock.begin < end && lock.end > begin) {
-        // shortcut: a range this descriptor locks counts as free, without
-        // checking other processes on it; SQLite only asks about ranges it
-        // does not hold.
-        return true;
-      }
+  auto file = detail::lockedFile(hostFd);
+  if (file == nullptr) {
+    return true;
+  }
+  for (auto &lock : file->held) {
+    if (lock.begin < end && lock.end > begin) {
+      // shortcut: a range this process locks counts as free, without
+      // checking other processes on it; SQLite only asks about ranges it
+      // does not hold.
+      return true;
     }
   }
 
-  if (!detail::lockRange(handle, begin, end, type)) {
+  if (!detail::lockRange(file->owner, begin, end, type)) {
     return false;
   }
-  detail::unlockRange(handle, begin, end);
+  detail::unlockRange(file->owner, begin, end);
   return true;
 }
 } // namespace rpcsx::host

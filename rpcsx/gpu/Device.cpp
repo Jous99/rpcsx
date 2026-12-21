@@ -432,7 +432,19 @@ void Device::start() {
   int windowedPos[2]{};
   int windowedSize[2]{1920, 1080};
 
+  // Window events and pads are read every 4 ms. Reading them on every pass
+  // (XInput/HID queries go to the kernel) took most of this thread, which is
+  // also the one that runs the GPU command rings.
+  auto nextInputPoll = std::chrono::steady_clock::now();
+
   while (true) {
+    if (auto now = std::chrono::steady_clock::now(); now < nextInputPoll) {
+      processPipes();
+      continue;
+    } else {
+      nextInputPoll = now + std::chrono::milliseconds(4);
+    }
+
     {
       auto pollStart = std::chrono::steady_clock::now();
       glfwPollEvents();

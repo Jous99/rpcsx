@@ -115,7 +115,7 @@ orbis::SysResult orbis::sys_open(Thread *thread, ptr<const char> path,
     // if (path ==
     // std::string_view{"/app0/psm/Application/resource/Sce.Vsh.ShellUI.SystemMessage.rco"})
     // {
-    ORBIS_LOG_SUCCESS(__FUNCTION__, thread->tid, path, flags, mode, fd);
+    ORBIS_LOG_NOTICE(__FUNCTION__, thread->tid, path, flags, mode, fd);
     if (path == std::string_view{"/app0/wave/wave1.fbxd"}) {
       thread->where();
     }
@@ -235,7 +235,7 @@ orbis::SysResult orbis::sys_lseek(Thread *thread, sint fd, off_t offset,
     return ErrorCode::NOSYS;
   }
 
-  ORBIS_LOG_ERROR(__FUNCTION__, fd, offset, whence, file->nextOff);
+  ORBIS_LOG_NOTICE(__FUNCTION__, fd, offset, whence, file->nextOff);
   thread->retval[0] = file->nextOff;
   return {};
 }
@@ -260,7 +260,7 @@ orbis::SysResult orbis::sys_eaccess(Thread *thread, ptr<char> path,
   return ErrorCode::NOSYS;
 }
 orbis::SysResult orbis::sys_stat(Thread *thread, ptr<char> path, ptr<Stat> ub) {
-  ORBIS_LOG_WARNING(__FUNCTION__, path);
+  ORBIS_LOG_NOTICE(__FUNCTION__, path);
   rx::Ref<File> file;
   auto result = thread->tproc->ops->open(thread, path, 0, 0, &file);
   if (result.isError()) {
