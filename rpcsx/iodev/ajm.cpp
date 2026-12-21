@@ -802,7 +802,24 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
         format->channels = AJMChannels(instance.lastDecode.channels);
         format->sampleRate = instance.lastDecode.sampleRate;
         format->sampleFormat = instance.outputFormat;
-        // TODO: channel mask and bitrate
+        // Left unset, these held stale sideband bytes.
+        switch (static_cast<int>(format->channels)) {
+        case 1: format->unk0 = 0x4; break;   // mono
+        case 2: format->unk0 = 0x3; break;   // stereo
+        case 4: format->unk0 = 0x33; break;  // quad
+        case 6: format->unk0 = 0x60f; break; // 5.1
+        case 8: format->unk0 = 0x63f; break; // 7.1
+        default: format->unk0 = 0; break;
+        }
+        format->bitrate = 0;
+        if (instance.codec == AJM_CODEC_At9 && instance.at9.frameSamples != 0 &&
+            instance.at9.framesInSuperframe != 0) {
+          format->bitrate = instance.at9.superFrameSize * 8 *
+                            instance.at9.sampleRate /
+                            (instance.at9.frameSamples *
+                             instance.at9.framesInSuperframe);
+        }
+        format->unk1 = 0;
         currentSize += sizeof(AJMSidebandFormat);
       }
 
