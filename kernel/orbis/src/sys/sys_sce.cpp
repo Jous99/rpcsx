@@ -415,9 +415,13 @@ orbis::SysResult orbis::sys_evf_create(Thread *thread, ptr<const char[32]> name,
         thread->tproc->context->createEventFlag(_name, attrs, initPattern);
 
     eventFlag = insertedEvf;
+    if (inserted) {
+      eventFlag->ownerPid = thread->tproc->pid;
+    }
   } else {
     eventFlag = knew<EventFlag>(attrs, initPattern);
     std::strncpy(eventFlag->name, _name, 32);
+    eventFlag->ownerPid = thread->tproc->pid;
   }
 
   auto fd = thread->tproc->evfMap.insert(eventFlag);
@@ -432,6 +436,11 @@ orbis::SysResult orbis::sys_evf_delete(Thread *thread, sint id) {
     return ErrorCode::NOENT;
   }
 
+  // Wake the waiters, also those of other processes that opened it by name
+  // (ShellUI's audio thread waits on audiod's mix flag of a closed port).
+  if (evf->ownerPid == thread->tproc->pid) {
+    evf->destroy();
+  }
   thread->tproc->evfMap.destroy(id);
   return {};
 }

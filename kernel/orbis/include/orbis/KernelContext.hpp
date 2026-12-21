@@ -41,6 +41,11 @@ public:
     std::lock_guard lock(m_evf_mtx);
 
     auto [it, inserted] = m_event_flags.try_emplace(std::move(name), nullptr);
+    if (!inserted && it->second->isDeleted) {
+      // A deleted flag of the same name (an audio port closed and opened
+      // again): give the new owner a fresh one.
+      inserted = true;
+    }
     if (inserted) {
       it->second = knew<EventFlag>(flags, initPattern);
       std::strncpy(it->second->name, it->first.c_str(), 32);
@@ -52,7 +57,8 @@ public:
   rx::Ref<EventFlag> findEventFlag(std::string_view name) {
     std::lock_guard lock(m_evf_mtx);
 
-    if (auto it = m_event_flags.find(name); it != m_event_flags.end()) {
+    if (auto it = m_event_flags.find(name);
+        it != m_event_flags.end() && !it->second->isDeleted) {
       return it->second;
     }
 
