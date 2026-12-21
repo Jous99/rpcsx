@@ -1,4 +1,6 @@
 #include "ajm.hpp"
+#include "orbis/thread/Process.hpp"
+#include <cstdlib>
 #include "io-device.hpp"
 #include "orbis-config.hpp"
 #include "orbis/IoDevice.hpp"
@@ -176,9 +178,21 @@ struct AjmIoctlInstanceCreate {
   orbis::uint32_t unk[4];
 };
 static orbis::ErrorCode
-ajm_ioctl_instance_create(orbis::Thread *, AjmDevice *device,
+ajm_ioctl_instance_create(orbis::Thread *thread, AjmDevice *device,
                           AjmIoctlInstanceCreate &args) {
   ORBIS_LOG_WARNING(__FUNCTION__, args.flags, args.codec);
+  // Workaround: once ShellUI (always pid 60001) starts its background music
+  // stream, the menu often freezes for good after the user is picked. Without
+  // a decoder ShellUI plays no music and the menu starts every time.
+  // shortcut: drops ShellUI's AT9 sounds; remove once the libScePsm stream
+  // starvation is fixed. RPCSX_SHELL_MUSIC=1 turns the music back on.
+  static const bool shellMusic = [] {
+    auto value = std::getenv("RPCSX_SHELL_MUSIC");
+    return value != nullptr && value[0] == '1';
+  }();
+  if (!shellMusic && thread->tproc->pid == 60001) {
+    return orbis::ErrorCode::NOMEM;
+  }
   std::lock_guard lock(device->mtx);
 
   auto codecId = AJMCodecs(args.codec);
