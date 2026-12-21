@@ -299,7 +299,12 @@ static void onSysExit(orbis::Thread *thread, int id, uint64_t *args,
     trackSyscallExit(thread);
   }
 
-  if (!result.isError() && !g_traceSyscalls && !isTracedProcess(thread)) {
+  if (!g_traceSyscalls && !isTracedProcess(thread) &&
+      (!result.isError() ||
+       // Failed syscalls are normal (a stat of a missing file) and printing
+       // them with a stack trace cost whole cores while the UI ran.
+       orbis::logs_level.load(std::memory_order::relaxed) <
+           orbis::LogLevel::Notice)) {
     return;
   }
 
