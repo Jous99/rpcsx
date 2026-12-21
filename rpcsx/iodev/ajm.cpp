@@ -823,6 +823,9 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
               runJob.pSideband + currentSize);
           info->superFrameSize = instance.at9.superFrameSize;
           info->framesInSuperFrame = instance.at9.framesInSuperframe;
+          // Bytes left in the current superframe: what the next frame may
+          // need (next_frame_size).
+          info->unk0 = instance.at9.superFrameDataLeft;
           info->frameSamples = instance.at9.frameSamples;
           currentSize += sizeof(AJMAt9CodecInfoSideband);
         } else if (instance.codec == AJM_CODEC_MP3) {
