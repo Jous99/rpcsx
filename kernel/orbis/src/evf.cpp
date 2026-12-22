@@ -107,11 +107,16 @@ orbis::ErrorCode orbis::EventFlag::tryWait(Thread *thread,
   auto waitingThread =
       WaitingThread{.bitPattern = bitPattern, .waitMode = waitMode};
 
-  if (auto patValue = value.load(std::memory_order::relaxed);
-      waitingThread.test(patValue)) {
+  auto patValue = value.load(std::memory_order::relaxed);
+  // A failed poll still reports the flag's current pattern, like a timed-out
+  // wait. Leaving the result of the thread's previous wait made
+  // sceShellCoreUtilIsTemperatureDanger (bit 24 of a poll) return true on
+  // some boots, and ShellUI showed the overheating dialog.
+  thread->evfResultPattern = patValue;
+
+  if (waitingThread.test(patValue)) {
     auto resultValue = waitingThread.applyClear(patValue);
     value.store(resultValue, std::memory_order::relaxed);
-    thread->evfResultPattern = patValue;
     return {};
   }
 
