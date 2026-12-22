@@ -145,6 +145,12 @@ public:
   // Host file the integer registry is saved to, so settings survive a
   // restart; empty: not saved.
   char regMgrSavePath[512]{};
+
+  // Network settings one process stores and all read (netcontrol): DNS
+  // servers and others, by operation.
+  rx::shared_mutex netSettingsMtx;
+  kmap<std::uint32_t, kvector<std::byte>> netSettings;
+
   std::vector<std::tuple<std::uint8_t *, size_t>> dialogs{};
 
   FwType fwType = FwType::Unknown;

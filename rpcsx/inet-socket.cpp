@@ -54,6 +54,11 @@ constexpr int kSoSendTimeout = 0x1005;
 constexpr int kSoReceiveTimeout = 0x1006;
 constexpr int kSoError = 0x1007;
 constexpr int kSoType = 0x1008;
+// Sony's additions; libSceNet uses these timeouts and not the BSD ones.
+constexpr int kSoSceSendTimeout = 0x1105;
+constexpr int kSoSceReceiveTimeout = 0x1106;
+constexpr int kSoSceAcceptTimeout = 0x1107;
+constexpr int kSoSceConnectTimeout = 0x1108;
 constexpr int kSoNonBlocking = 0x1200;
 
 constexpr std::size_t kMaxPacket = 0x10000;
@@ -73,6 +78,8 @@ struct InetSocket : SocketFile {
   // Microseconds; 0 waits forever.
   std::atomic<std::uint64_t> sendTimeout{0};
   std::atomic<std::uint64_t> receiveTimeout{0};
+  std::atomic<std::uint64_t> acceptTimeout{0};
+  std::atomic<std::uint64_t> connectTimeout{0};
 
   bool isStream() const { return type == kStream; }
   bool blocks(int flags) const {
@@ -122,16 +129,26 @@ orbis::ErrorCode writeAddress(InetAddress address, orbis::ptr<void> to,
   return orbis::uwrite(sizePtr, size);
 }
 
-// Waits in slices, so that netabort() ends the wait.
-orbis::ErrorCode waitReady(InetSocket *socket, bool write) {
-  constexpr int kSliceMs = 20;
-  auto timeout = write ? socket->sendTimeout.load()
-                       : socket->receiveTimeout.load();
+// Waits for up to `timeout` microseconds (0: forever).
+//
+// shortcut: the wait is polled in slices, because the host's socket wait
+// cannot be woken. Between slices the thread takes its pending interrupts
+// (Mono's garbage collector suspends every thread and waits for them) and
+// notices netabort(). Wait on an event object if the wakeups ever show up in
+// a profile.
+orbis::ErrorCode waitReady(InetSocket *socket, bool write,
+                           std::uint64_t timeout) {
+  constexpr int kSliceMs = 5;
   auto start = std::chrono::steady_clock::now();
   auto aborts = socket->aborts.load();
 
-  orbis::scoped_unblock unblock;
-  while (!rpcsx::host::waitSocket(socket->hostFd, write, kSliceMs)) {
+  while (true) {
+    {
+      orbis::scoped_unblock_now unblock;
+      if (rpcsx::host::waitSocket(socket->hostFd, write, kSliceMs)) {
+        return {};
+      }
+    }
     if (socket->aborts != aborts) {
       return orbis::ErrorCode::INTR;
     }
@@ -140,7 +157,6 @@ orbis::ErrorCode waitReady(InetSocket *socket, bool write) {
       return orbis::ErrorCode::AGAIN;
     }
   }
-  return {};
 }
 
 orbis::ErrorCode readVectors(std::vector<orbis::IoVec> &result,
@@ -196,7 +212,7 @@ void answerDhcp(InetSocket *socket, std::span<const std::uint8_t> request) {
                                     .gateway = network->gateway,
                                     .dns = {network->dns[0], network->dns[1]}});
   if (!reply.empty()) {
-    ORBIS_LOG_NOTICE("dhcp: answering the guest", int(reply[242]));
+    ORBIS_LOG_WARNING("dhcp: answering the guest", int(reply[242]));
     rpcsx::host::sendInetSocket(socket->hostFd, reply.data(), reply.size(),
                                 &self);
   }
@@ -237,7 +253,7 @@ orbis::ErrorCode sendVectors(InetSocket *socket,
     if (!wouldBlock()) {
       error = convertErrno();
     } else if (socket->blocks(flags)) {
-      error = waitReady(socket, true);
+      error = waitReady(socket, true, socket->sendTimeout);
       if (error == orbis::ErrorCode{}) {
         continue;
       }
@@ -277,7 +293,7 @@ orbis::ErrorCode receiveVectors(InetSocket *socket,
       if (!wouldBlock() && !unbound) {
         error = convertErrno();
       } else if (socket->blocks(flags)) {
-        error = waitReady(socket, false);
+        error = waitReady(socket, false, socket->receiveTimeout);
         if (error == orbis::ErrorCode{}) {
           continue;
         }
@@ -290,7 +306,7 @@ orbis::ErrorCode receiveVectors(InetSocket *socket,
       if (from.port == toNetwork(53)) {
         auto filtered = inet::filterDnsReply({buffer.data(), size});
         if (filtered != size) {
-          ORBIS_LOG_NOTICE("dns: blocked a PSN name", socket->name);
+          ORBIS_LOG_WARNING("dns: blocked a PSN name", socket->name);
           size = filtered;
         }
       }
@@ -413,7 +429,7 @@ orbis::ErrorCode inet_accept(orbis::File *file, orbis::SocketAddress *address,
     if (!socket->blocks(0)) {
       return orbis::ErrorCode::AGAIN;
     }
-    ORBIS_RET_ON_ERROR(waitReady(socket, false));
+    ORBIS_RET_ON_ERROR(waitReady(socket, false, socket->acceptTimeout));
   }
 
   auto accepted = wrapInetSocket(fd, socket->name, socket->type, socket->prot);
@@ -427,6 +443,10 @@ orbis::ErrorCode inet_connect(orbis::File *file, orbis::SocketAddress *address,
   auto socket = toInet(file);
   InetAddress target;
   ORBIS_RET_ON_ERROR(readAddress(target, address, addressLen));
+
+  auto ip = reinterpret_cast<const std::uint8_t *>(&target.ip);
+  ORBIS_LOG_WARNING(__FUNCTION__, socket->name, int(ip[0]), int(ip[1]),
+                    int(ip[2]), int(ip[3]), int(toNetwork(target.port)));
 
   // DNS over TCP would go around the PSN filter of receiveVectors().
   if (socket->isStream() && target.port == toNetwork(53)) {
@@ -442,7 +462,7 @@ orbis::ErrorCode inet_connect(orbis::File *file, orbis::SocketAddress *address,
     return orbis::ErrorCode::INPROGRESS;
   }
 
-  auto error = waitReady(socket, true);
+  auto error = waitReady(socket, true, socket->connectTimeout);
   if (error == orbis::ErrorCode::AGAIN) {
     return orbis::ErrorCode::TIMEDOUT;
   }
@@ -599,7 +619,14 @@ orbis::ErrorCode inet_setsockopt(orbis::File *file, orbis::sint level,
   if (level == kSolSocket) {
     if (name == kSoNonBlocking) {
       socket->nonBlocking = value != 0;
-    } else if (name == kSoSendTimeout || name == kSoReceiveTimeout) {
+    } else if (auto target =
+                   name == kSoSendTimeout || name == kSoSceSendTimeout
+                       ? &socket->sendTimeout
+                   : name == kSoReceiveTimeout || name == kSoSceReceiveTimeout
+                       ? &socket->receiveTimeout
+                   : name == kSoSceAcceptTimeout  ? &socket->acceptTimeout
+                   : name == kSoSceConnectTimeout ? &socket->connectTimeout
+                                                  : nullptr) {
       // libSceNet passes microseconds, libkernel a timeval.
       std::uint64_t timeout = std::uint32_t(value);
       if (valsize == 16) {
@@ -611,8 +638,7 @@ orbis::ErrorCode inet_setsockopt(orbis::File *file, orbis::sint level,
         }
         timeout = time[0] * 1'000'000 + time[1];
       }
-      (name == kSoSendTimeout ? socket->sendTimeout : socket->receiveTimeout) =
-          timeout;
+      *target = timeout;
     }
   }
 

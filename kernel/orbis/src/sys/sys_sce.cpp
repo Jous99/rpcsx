@@ -162,7 +162,43 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
     return {};
   }
 
-  return {};
+  // Settings SceNetCtl stores (0x2......) and libSceNet reads in any process:
+  // the DNS servers (0x2, {u32 dns[2], u32 flags, ...}), their IPv6
+  // counterpart (0x101) and others whose layout is not known. What was never
+  // set reads as zero; the resolver took stack garbage for DNS servers.
+  constexpr std::uint32_t kSet = 0x20000000;
+  std::uint32_t setting = op & 0xfff;
+  bool isSetting = setting == 0x2 || setting == 0x101 || setting == 0x12 ||
+                   setting == 0x25 || setting == 0x27;
+  if (buf == nullptr || nbuf > 0x100) {
+    return {};
+  }
+
+  if (op & kSet) {
+    if (isSetting) {
+      kvector<std::byte> value(nbuf);
+      ORBIS_RET_ON_ERROR(ureadRaw(value.data(), buf, nbuf));
+      if (setting == 0x2 && nbuf >= 4) {
+        auto ip = reinterpret_cast<const std::uint8_t *>(value.data());
+        ORBIS_LOG_WARNING("netcontrol: DNS server", int(ip[0]), int(ip[1]),
+                          int(ip[2]), int(ip[3]));
+      }
+      std::lock_guard lock(g_context->netSettingsMtx);
+      g_context->netSettings[setting] = std::move(value);
+    }
+    return {};
+  }
+
+  std::byte value[0x100]{};
+  if (isSetting) {
+    std::lock_guard lock(g_context->netSettingsMtx);
+    auto it = g_context->netSettings.find(setting);
+    if (it != g_context->netSettings.end()) {
+      std::memcpy(value, it->second.data(),
+                  std::min<std::size_t>(it->second.size(), nbuf));
+    }
+  }
+  return uwriteRaw(buf, value, nbuf);
 }
 orbis::SysResult orbis::sys_netabort(Thread *thread, sint fd, sint flags) {
   auto file = thread->tproc->fileDescriptors.get(fd);
