@@ -88,6 +88,7 @@ int main() {
 
   auto web = inet::makeWebReply(true);
   auto head = inet::makeWebReply(false);
+  assert(web.contains("\r\nContent-Type: application/xml\r\n"));
   assert(web.starts_with(head) && head.ends_with("\r\n\r\n"));
   assert(head.contains("Length: " + std::to_string(web.size() - head.size())));
   std::puts("ok");

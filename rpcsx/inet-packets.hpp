@@ -129,11 +129,12 @@ inline bool isLocalHost(std::string_view name) {
   return name.ends_with(".ps4.update.playstation.net");
 }
 
+// The test rejects any content type but application/xml.
 inline std::string makeWebReply(bool withBody) {
   constexpr std::string_view kBody =
       "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
       "<update_data_list></update_data_list>\n";
-  auto reply = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n"
+  auto reply = "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\n"
                "Content-Length: " +
                std::to_string(kBody.size()) + "\r\nConnection: close\r\n\r\n";
   if (withBody) {
