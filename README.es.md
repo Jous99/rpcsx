@@ -23,6 +23,7 @@ Todo lo detallado está en la carpeta [docs](docs/es/README.md):
 | [Compilar](docs/es/building.md) | Requisitos, descarga del código y compilación en Windows y Linux |
 | [Firmware y arranque](docs/es/firmware-and-running.md) | Preparar el firmware, arrancar, controles y opciones |
 | [Red por cable](docs/es/network.md) | Qué funciona, qué no y cómo probarlo |
+| [Servicios de PSN](docs/es/psn-services.md) | Qué pide el sistema a Sony y qué tendría que responder rpsxn |
 | [Depuración](docs/es/debugging.md) | Registros y variables para buscar fallos |
 | [Arquitectura](docs/es/architecture.md) | Cómo está hecho por dentro y cómo se adaptó a Windows |
 | [Cambios y problemas conocidos](docs/es/changes.md) | Diferencias con el RPCSX original y fallos abiertos |

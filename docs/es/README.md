@@ -12,6 +12,7 @@ Si es tu primera vez, sigue este orden:
 Cuando algo falle o quieras tocar el código:
 
 - [Depuración](debugging.md): dónde están los registros y qué activar.
+- [Servicios de PSN](psn-services.md): qué pide el sistema a Sony.
 - [Arquitectura](architecture.md): cómo está organizado el código.
 - [Cambios y problemas conocidos](changes.md): qué añade este fork y qué falta.
 

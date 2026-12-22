@@ -23,6 +23,7 @@ The details are in the [docs](docs/en/README.md) folder:
 | [Building](docs/en/building.md) | Requirements, getting the source and building on Windows and Linux |
 | [Firmware and running](docs/en/firmware-and-running.md) | Preparing the firmware, starting, controls and options |
 | [Wired network](docs/en/network.md) | What works, what does not and how to try it |
+| [PSN services](docs/en/psn-services.md) | What the system asks Sony for and what rpsxn would have to answer |
 | [Debugging](docs/en/debugging.md) | Logs and variables for finding faults |
 | [Architecture](docs/en/architecture.md) | How it works inside and how it was ported to Windows |
 | [Changes and known issues](docs/en/changes.md) | Differences from the original RPCSX and open problems |

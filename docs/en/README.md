@@ -12,6 +12,7 @@ If this is your first time, follow this order:
 When something fails or you want to work on the code:
 
 - [Debugging](debugging.md): where the logs are and what to turn on.
+- [PSN services](psn-services.md): what the system asks Sony for.
 - [Architecture](architecture.md): how the code is organized.
 - [Changes and known issues](changes.md): what this fork adds and what is
   missing.
