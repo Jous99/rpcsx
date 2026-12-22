@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "gcn.hpp"
 #include "Evaluator.hpp"
 #include "GcnInstruction.hpp"
@@ -28,6 +29,13 @@
 
 using namespace shader;
 using namespace shader::spv;
+
+// Printing every guest instruction and CFG of every shader filled the GPU log
+// and slowed each conversion: only with RPCSX_DUMP_SHADERS.
+static bool dumpShaderSource() {
+  static const bool enabled = std::getenv("RPCSX_DUMP_SHADERS") != nullptr;
+  return enabled;
+}
 
 void dump(auto... objects) {
   ir::NameStorage ns;
@@ -1148,7 +1156,9 @@ static ir::Value deserializeGcnRegion(
     auto loc = locBuilder.getLocation(instAddress);
     shader::GcnInstruction isaInst;
     readGcnInst(isaInst, instAddress, readMemory);
-    isaInst.dump();
+    if (dumpShaderSource()) {
+      isaInst.dump();
+    }
     currentOp = isaInst.op;
 
     if (isaInst == ir::sopp::ENDPGM) {
@@ -1932,7 +1942,9 @@ gcn::deserialize(gcn::Context &context, const gcn::Environment &environment,
     exitLabel.replaceAllUsesWith(newLabel);
   }
 
-  rx::print("\n\n{}\n\n", buildCFG(context.entryPoint).genTest());
+  if (dumpShaderSource()) {
+    rx::print("\n\n{}\n\n", buildCFG(context.entryPoint).genTest());
+  }
 
   structurizeCfg(context, context.body);
 
