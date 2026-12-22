@@ -77,6 +77,8 @@ struct InetSocket : SocketFile {
   std::atomic<bool> nonBlocking{false};
   std::atomic<bool> dhcpClient{false};
   std::atomic<std::uint32_t> aborts{0};
+  // Waits netabort() ends although they start later: 1 receives, 2 sends.
+  std::atomic<int> abortNext{0};
   // Microseconds; 0 waits forever.
   std::atomic<std::uint64_t> sendTimeout{0};
   std::atomic<std::uint64_t> receiveTimeout{0};
@@ -151,8 +153,10 @@ orbis::ErrorCode waitReady(InetSocket *socket, bool write,
         return {};
       }
     }
-    if (socket->aborts != aborts) {
-      return orbis::ErrorCode::INTR;
+    int direction = write ? 2 : 1;
+    if (socket->aborts != aborts ||
+        (socket->abortNext.fetch_and(~direction) & direction) != 0) {
+      return orbis::ErrorCode::NETABORT;
     }
     if (timeout != 0 && std::chrono::steady_clock::now() - start >=
                             std::chrono::microseconds(timeout)) {
@@ -491,7 +495,9 @@ orbis::ErrorCode inet_getsockname(orbis::File *file,
   return writeAddress(result, address, addressLen);
 }
 
-orbis::ErrorCode inet_netabort(orbis::File *file, orbis::Thread *) {
+orbis::ErrorCode inet_netabort(orbis::File *file, orbis::sint flags,
+                               orbis::Thread *) {
+  toInet(file)->abortNext |= flags & 3;
   ++toInet(file)->aborts;
   return {};
 }
@@ -683,6 +689,15 @@ orbis::ErrorCode inet_setsockopt(orbis::File *file, orbis::sint level,
                                    &value, sizeof(value));
     }
   } else if (toHostOption(hostLevel, hostName)) {
+    // Multicast options may name the interface by index (0.0.0.n), and the
+    // guest's indices are not the host's: use the default one.
+    std::size_t interfaceAt = name == 9 ? 0 : 4;
+    if (level == 0 && (name == 9 || name == 12 || name == 13) &&
+        option.size() >= interfaceAt + 4 &&
+        option[interfaceAt] == std::byte{}) {
+      std::memset(option.data() + interfaceAt, 0, 4);
+    }
+
     // One-byte values (IP_MULTICAST_TTL) are integers on the host.
     bool byte = valsize == 1;
     if (!rpcsx::host::setSocketOption(

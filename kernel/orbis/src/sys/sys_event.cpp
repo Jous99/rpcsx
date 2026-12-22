@@ -10,6 +10,26 @@
 #include <list>
 #include <span>
 
+// sceNetEpollAbort(). Closing the wired connection stops its DHCP thread so.
+static orbis::ErrorCode kqueue_netabort(orbis::File *file, orbis::sint flags,
+                                        orbis::Thread *) {
+  constexpr orbis::sint kPreserve = 1; // also end a wait that starts later
+  auto kq = static_cast<orbis::KQueue *>(file);
+  std::lock_guard lock(kq->mtx);
+  ++kq->aborts;
+  if (flags & kPreserve) {
+    kq->abortNext = true;
+  }
+  kq->cv.notify_all(kq->mtx);
+  return {};
+}
+
+static const orbis::FileOps kqueueOps = {
+    .netabort = kqueue_netabort,
+};
+
+orbis::KQueue::KQueue() { ops = &kqueueOps; }
+
 orbis::SysResult orbis::sys_kqueue(Thread *thread) {
   auto queue = knew<KQueue>();
   if (queue == nullptr) {
@@ -266,12 +286,21 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
   result.reserve(nevents);
 
   ErrorCode errorCode{};
+  std::uint32_t aborts;
+  {
+    std::lock_guard lock(kq->mtx);
+    aborts = kq->aborts;
+  }
 
   while (true) {
     bool canSleep = true;
 
     {
       std::lock_guard lock(kq->mtx);
+      if (kq->aborts != aborts || kq->abortNext) {
+        kq->abortNext = false;
+        return ErrorCode::NETABORT;
+      }
       while (result.size() < nevents && !kq->triggeredEvents.empty()) {
         result.push_back(kq->triggeredEvents.back());
         kq->triggeredEvents.pop_back();

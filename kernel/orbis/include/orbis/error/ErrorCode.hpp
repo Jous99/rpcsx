@@ -107,6 +107,8 @@ enum class ErrorCode : int {
 
   NOTCAPABLE = 93, // Capabilities insufficient
   CAPMODE = 94,    // Not permitted in capability mode
+
+  NETABORT = 167, // Sony: ended by netabort(); libSceNet retries on INTR
 };
 } // namespace orbis
 

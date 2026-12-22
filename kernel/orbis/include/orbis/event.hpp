@@ -10,5 +10,10 @@ struct KQueue : orbis::File {
   kstring name;
   kvector<KEvent> triggeredEvents;
   std::list<KNote, kallocator<KNote>> notes;
+  // netabort(): ends the waits in progress, or the next one (guarded by mtx).
+  std::uint32_t aborts = 0;
+  bool abortNext = false;
+
+  KQueue();
 };
 } // namespace orbis

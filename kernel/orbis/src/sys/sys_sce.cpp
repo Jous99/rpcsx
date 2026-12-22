@@ -214,7 +214,7 @@ orbis::SysResult orbis::sys_netabort(Thread *thread, sint fd, sint flags) {
   }
 
   if (auto netabort = file->ops->netabort) {
-    return netabort(file.get(), thread);
+    return netabort(file.get(), flags, thread);
   }
 
   return ErrorCode::NOSYS;
