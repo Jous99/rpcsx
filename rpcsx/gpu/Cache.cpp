@@ -1528,13 +1528,11 @@ Cache::Shader Cache::Tag::getShader(const ShaderKey &key,
     if (dumpShaders) {
       converted->info.resources.dump();
     }
-    if (!shader::spv::validate(converted->spv)) {
-      // The only failures seen (ShellUI) are switch cases that fall through
-      // to a case listed earlier, which drivers accept. Refusing the shader
-      // skipped the draw and compiled it again on every draw (~60 ms each).
-      if (dumpShaders) {
-        shader::spv::dump(converted->spv, true);
-      }
+    // The only validation failures seen (ShellUI) are switch cases that fall
+    // through to a case listed earlier, which drivers accept, so the result
+    // only matters for a dump. Validating took ~150 ms on big ShellUI shaders.
+    if (dumpShaders && !shader::spv::validate(converted->spv)) {
+      shader::spv::dump(converted->spv, true);
     }
 
     if (dumpShaders) {

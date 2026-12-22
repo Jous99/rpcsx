@@ -824,8 +824,22 @@ private:
     };
 
     consider(var);
-    for (auto component : getMatchList(var)) {
-      consider(component);
+    // A register file var has thousands of components while a scope defines
+    // few vars: looking each component up took 0.8 s for one ShellUI shader
+    // (ShellCore kills the UI after about 1 s without a frame). Walk
+    // whichever side is smaller; the match list is sorted.
+    auto &matchList = getMatchList(var);
+    if (entry.defs.size() < matchList.size()) {
+      for (auto &[defVar, orderedDef] : entry.defs) {
+        if ((best.second == nullptr || orderedDef.first > best.first) &&
+            std::binary_search(matchList.begin(), matchList.end(), defVar)) {
+          best = orderedDef;
+        }
+      }
+    } else {
+      for (auto component : matchList) {
+        consider(component);
+      }
     }
     return best.second;
   }
