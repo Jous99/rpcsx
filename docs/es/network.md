@@ -1,5 +1,7 @@
 # Red por cable
 
+[English](../en/network.md) | **Español**
+
 La consola emulada ve un cable de red conectado siempre que el PC tenga conexión
 IPv4, aunque el PC use Wi-Fi. En el PC no hay que configurar nada.
 

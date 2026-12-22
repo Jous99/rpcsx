@@ -1,5 +1,7 @@
 # Depuración
 
+[English](../en/debugging.md) | **Español**
+
 Depurar es averiguar por qué algo falla. Lo primero es mirar los registros.
 
 ## Registros

@@ -1,5 +1,7 @@
 # Arquitectura
 
+[English](../en/architecture.md) | **Español**
+
 ## Idea general
 
 RPCSX ejecuta el código x86-64 de la PS4 directamente en el procesador del PC.

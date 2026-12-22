@@ -1,12 +1,14 @@
 # Cambios y problemas conocidos
 
+[English](../en/changes.md) | **Español**
+
 ## Cambios respecto al RPCSX original
 
 **Red**
 - Las conexiones IPv4 de la consola usan las del PC; hay cable de red con avisos
   de conexión, ruta por defecto y `netabort` en sockets y kqueues.
 - El emulador contesta al DHCP y a la prueba de conexión, y los nombres de los
-  servidores de Sony no se encuentran. Ver [red por cable](red.md).
+  servidores de Sony no se encuentran. Ver [red por cable](network.md).
 
 **Arranque**
 - Los `sysctl` `machdep.aeolia.alert.thermal*` indican que no hay aviso de
@@ -38,7 +40,7 @@
 
 **Windows**
 - Capa `rpcsx/host` para aislar el código de cada sistema. Ver
-  [arquitectura](arquitectura.md).
+  [arquitectura](architecture.md).
 - El código de la consola se ejecuta en Windows, con cada proceso de la consola en
   un proceso propio.
 

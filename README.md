@@ -1,65 +1,66 @@
-# RPCSX: software del sistema de PS4 y PS5
+# RPCSX: PS4 and PS5 system software
 
-Fork experimental de [RPCSX](https://github.com/RPCSX/rpcsx) centrado en
-arrancar el **software del sistema de PS4**: desde `mini-syscore.elf` hasta el
-menú de la consola. Es el paso previo a emular el de PS5, que comparte con él
-gran parte del kernel y de los programas del sistema.
+**English** | [Español](README.es.md)
 
-El objetivo es un emulador **multiplataforma**, para Linux y para Windows sin
+Experimental fork of [RPCSX](https://github.com/RPCSX/rpcsx) focused on booting
+the **PS4 system software**, from `mini-syscore.elf` to the console's menu. It
+is the step before emulating the PS5 one, which shares much of its kernel and
+system programs with it.
+
+The goal is a **cross-platform** emulator, for Linux and for Windows without
 WSL.
 
 > [!WARNING]
-> Es software de investigación en pleno desarrollo. No ejecuta juegos y puede
-> cerrarse o quedarse parado.
+> This is research software under heavy development. It does not run games, and
+> it can close or stop responding.
 
-## Documentación
+## Documentation
 
-Todo lo detallado está en la carpeta [docs](docs/README.md):
+The details are in the [docs](docs/en/README.md) folder:
 
-| Guía | Qué explica |
+| Guide | What it explains |
 |---|---|
-| [Compilar](docs/compilar.md) | Requisitos, descarga del código y compilación en Windows y Linux |
-| [Firmware y arranque](docs/firmware-y-arranque.md) | Preparar el firmware, arrancar, controles y opciones |
-| [Red por cable](docs/red.md) | Qué funciona, qué no y cómo probarlo |
-| [Depuración](docs/depuracion.md) | Registros y variables para buscar fallos |
-| [Arquitectura](docs/arquitectura.md) | Cómo está hecho por dentro y cómo se adaptó a Windows |
-| [Cambios y problemas conocidos](docs/cambios.md) | Diferencias con el RPCSX original y fallos abiertos |
+| [Building](docs/en/building.md) | Requirements, getting the source and building on Windows and Linux |
+| [Firmware and running](docs/en/firmware-and-running.md) | Preparing the firmware, starting, controls and options |
+| [Wired network](docs/en/network.md) | What works, what does not and how to try it |
+| [Debugging](docs/en/debugging.md) | Logs and variables for finding faults |
+| [Architecture](docs/en/architecture.md) | How it works inside and how it was ported to Windows |
+| [Changes and known issues](docs/en/changes.md) | Differences from the original RPCSX and open problems |
 
-## Inicio rápido en Windows
+## Quick start on Windows
 
-Con el código ya [descargado y compilado](docs/compilar.md) y el
-[firmware preparado](docs/firmware-y-arranque.md):
+Once the code is [downloaded and built](docs/en/building.md) and the
+[firmware is ready](docs/en/firmware-and-running.md):
 
 ```powershell
-build-windows\bin\rpcsx.exe --fw D:\ruta\al\firmware
+build-windows\bin\rpcsx.exe --fw D:\path\to\firmware
 ```
 
-## Estado
+## Status
 
-| Parte | Estado |
+| Part | Status |
 |---|---|
-| Arranque hasta el menú | ✅ En Windows y Linux; algún arranque puede fallar |
-| Imagen | ✅ Con Vulkan en una tarjeta gráfica real; hay textos que salen cortados |
-| Sonido | ⚠️ Funciona, sin la música del menú |
-| Teclado y mandos | ✅ |
-| Red por cable | ✅ Pasa la prueba de conexión de la consola; probada solo en Windows. [Detalles](docs/red.md) |
-| PSN | ❌ Los servidores de Sony están bloqueados a propósito |
-| Juegos | ❌ Fuera del alcance por ahora |
-| Software del sistema de PS5 | 🚧 A la espera de un volcado de una PS5 propia |
+| Boot to the menu | ✅ On Windows and Linux; some boots can fail |
+| Picture | ✅ With Vulkan on a real graphics card; some texts are cut off |
+| Sound | ⚠️ Works, without the menu music |
+| Keyboard and gamepads | ✅ |
+| Wired network | ✅ Passes the console's connection test; tested on Windows only. [Details](docs/en/network.md) |
+| PSN | ❌ Sony's servers are blocked on purpose |
+| Games | ❌ Out of scope for now |
+| PS5 system software | 🚧 Waiting for a dump from a PS5 we own |
 
-## Aviso legal
+## Legal
 
-Este proyecto no contiene firmware, claves ni otro material de Sony con
-derechos de autor. Debes aportar el volcado del software del sistema de una
-consola tuya. No lo uses para piratería. PlayStation, PS4, PS5 y DUALSHOCK son
-marcas de Sony Interactive Entertainment Inc.; este proyecto no está afiliado a
-Sony ni cuenta con su respaldo.
+This project contains no Sony firmware, keys or other copyrighted material. You
+must provide a system software dump from a console you own. Do not use it for
+piracy. PlayStation, PS4, PS5 and DUALSHOCK are trademarks of Sony Interactive
+Entertainment Inc.; this project is not affiliated with or endorsed by Sony.
 
-## Licencia y créditos
+## License and credits
 
-Se distribuye con la [GNU General Public License v2.0](LICENSE), como el RPCSX
-original.
+Licensed under the [GNU General Public License v2.0](LICENSE), like the original
+RPCSX.
 
-Se apoya en el trabajo del equipo y los colaboradores de
-[RPCSX](https://github.com/RPCSX/rpcsx) y del proyecto
-[RPCS3](https://github.com/RPCS3/rpcs3), cuyo código incluye RPCSX.
+Built on the work of the [RPCSX](https://github.com/RPCSX/rpcsx) team and
+contributors, and of the [RPCS3](https://github.com/RPCS3/rpcs3) project, whose
+code RPCSX includes.

@@ -1,5 +1,7 @@
 # Compilar
 
+[English](../en/building.md) | **Español**
+
 Compilar es convertir el código fuente en el programa `rpcsx`. Solo hace falta
 hacerlo la primera vez y cada vez que cambie el código.
 
@@ -66,7 +68,7 @@ queda en `build-windows\bin\rpcsx.exe`.
 emulador sin escribir comandos. Se maneja con el teclado (flechas, Intro, `S`
 para los ajustes y Esc) o con un mando XInput.
 
-![Lanzador de RPCSX](../tools/launcher-windows/screenshot.png)
+![Lanzador de RPCSX](../../tools/launcher-windows/screenshot.png)
 
 Necesita el SDK de .NET 8:
 
@@ -113,4 +115,4 @@ Los programas quedan en `build/bin/`: `rpcsx`, `unself` y `gcn-shader-tool`. Al
 preparar la compilación se descarga LLVM ya compilado; con `-DBUILD_LLVM=ON` se
 compila desde el submódulo.
 
-Siguiente paso: [firmware y arranque](firmware-y-arranque.md).
+Siguiente paso: [firmware y arranque](firmware-and-running.md).

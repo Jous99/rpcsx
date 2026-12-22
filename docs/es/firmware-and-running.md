@@ -1,5 +1,7 @@
 # Firmware y arranque
 
+[English](../en/firmware-and-running.md) | **Español**
+
 ## Preparar el firmware
 
 El firmware es el software del sistema de la consola. RPCSX no lo incluye:
@@ -91,8 +93,8 @@ También hay ajustes que se indican con variables de entorno:
 
 | Variable | Qué hace |
 |---|---|
-| `RPCSX_NET_LINK` | `up` conecta el cable de red de la consola y `down` lo desconecta. Ver [red por cable](red.md). |
-| `RPCSX_LOG_LEVEL` | Cuánto se escribe en los registros. Ver [depuración](depuracion.md). |
+| `RPCSX_NET_LINK` | `up` conecta el cable de red de la consola y `down` lo desconecta. Ver [red por cable](network.md). |
+| `RPCSX_LOG_LEVEL` | Cuánto se escribe en los registros. Ver [depuración](debugging.md). |
 | `RPCSX_MBUS_PAD` | Aviso de mando conectado que se envía al arrancar, como `system:subsystem[:deviceId]` (por defecto `0:0:1000`), u `off` para no enviarlo. |
 | `RPCSX_SHELL_MUSIC` | `1` activa la música del menú, que todavía puede dejarlo parado. |
 | `VK_DRIVER_FILES` | Variable de Vulkan para elegir el controlador gráfico. |

@@ -74,7 +74,7 @@ inline void setCurrentThreadName(const char *name) {
 
 inline std::int64_t forkProcess() {
   // TODO(windows-port): guest processes need the multi-process design
-  // (CreateProcess and a shared kernel heap), see docs/arquitectura.md.
+  // (CreateProcess and a shared kernel heap), see docs/en/architecture.md.
   std::fprintf(stderr, "rpcsx: creating guest processes is not implemented "
                        "on Windows yet\n");
   errno = ENOSYS;
