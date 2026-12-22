@@ -5,6 +5,10 @@
 #include "utils/Logs.hpp"
 #include <chrono>
 #include <span>
+#include <mutex>
+#include <set>
+#include <string>
+#include <thread>
 
 // RPCSX_TRACE_IPMI_EVF=1: log IPMI client event flag sets and successful
 // polls (how servers such as SceNetCtl signal callbacks to their clients).
@@ -1072,6 +1076,39 @@ orbis::SysResult orbis::sysIpmiClientConnect(Thread *thread, ptr<uint> result,
   ORBIS_RET_ON_ERROR(uread(_params, ptr<IpmiClientConnectParams>(params)));
 
   auto server = g_context->findIpmiServer(client->name);
+
+  if (server == nullptr) {
+    // SceShellCore connects its UserServiceClient while another of its
+    // threads is still creating the SceUserService server. Failing at once
+    // made ShellCore report a critical init error and reboot into safe mode
+    // on some boots (black screen). Give a server being created a moment,
+    // once per name: clients of services that never start retry in a loop.
+    static std::mutex missingMtx;
+    static std::set<std::string> missing;
+    std::string name(client->name);
+    bool known;
+    {
+      std::lock_guard lock(missingMtx);
+      known = missing.contains(name);
+    }
+
+    if (!known) {
+      auto start = std::chrono::steady_clock::now();
+      while (server == nullptr && std::chrono::steady_clock::now() - start <
+                                      std::chrono::milliseconds(500)) {
+        {
+          orbis::scoped_unblock unblock;
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        server = g_context->findIpmiServer(client->name);
+      }
+
+      if (server == nullptr) {
+        std::lock_guard lock(missingMtx);
+        missing.insert(std::move(name));
+      }
+    }
+  }
 
   if (server == nullptr) {
     return SysResult::notAnError(ErrorCode::NOENT);
