@@ -327,17 +327,33 @@ public:
     // debugName = "direct";
   }
 
-  void initHostVisible(std::size_t size) {
+  // cpuReads: the CPU reads the memory back (buffers the GPU writes). Reading
+  // Resizable BAR VRAM runs at ~25 MB/s, so such a pool uses cached system
+  // memory instead.
+  void initHostVisible(std::size_t size, bool cpuReads = false) {
     assert(mMemory.getHandle() == nullptr);
     auto properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                       VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+    if (cpuReads) {
+      auto cachedProperties = properties | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+      auto &memoryProperties = context->physicalMemoryProperties;
+      for (std::uint32_t i = 0; i < memoryProperties.memoryTypeCount; ++i) {
+        auto flags = memoryProperties.memoryTypes[i].propertyFlags;
+        if ((flags & cachedProperties) == cachedProperties &&
+            (flags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) == 0) {
+          properties = cachedProperties;
+          break;
+        }
+      }
+    }
 
     // With Resizable BAR the GPU exposes VRAM the CPU can map. Shaders and
     // tiling passes read these buffers constantly, and over PCIe from system
     // RAM that kept the GPU 98% busy on stalls. RPCSX_GPU_REBAR=0 opts out.
     auto rebarProperties = properties | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     auto rebarEnv = std::getenv("RPCSX_GPU_REBAR");
-    bool useRebar = rebarEnv == nullptr || rebarEnv[0] != '0';
+    bool useRebar = !cpuReads && (rebarEnv == nullptr || rebarEnv[0] != '0');
     if (useRebar) {
       auto &memoryProperties = context->physicalMemoryProperties;
       bool found = false;
@@ -356,6 +372,8 @@ public:
     std::fprintf(stderr, "vk: host-visible pool in %s memory\n",
                  (properties & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
                      ? "device-local (Resizable BAR)"
+                 : (properties & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+                     ? "cached system"
                      : "system");
 
     auto memory = DeviceMemory::Allocate(size, ~0, properties);
@@ -377,6 +395,20 @@ public:
     mMemory = DeviceMemory::Allocate(size, ~0, properties);
     table.map(0, size);
     // debugName = "local";
+  }
+
+  // Whether allocate() can find size bytes (allocate() aborts when it
+  // cannot). One alignment of slack covers the driver rounding the size up.
+  bool canAllocate(std::size_t size, std::size_t alignment = 64 * 1024) {
+    std::lock_guard lock(mMtx);
+    for (auto elem : table) {
+      auto offset = (elem.beginAddress + alignment - 1) & ~(alignment - 1);
+      if (offset < elem.endAddress &&
+          elem.endAddress - offset >= size + alignment) {
+        return true;
+      }
+    }
+    return false;
   }
 
   DeviceMemoryRef allocate(VkMemoryRequirements requirements) {
@@ -1010,6 +1042,7 @@ public:
 };
 
 vk::MemoryResource &getHostVisibleMemory();
+vk::MemoryResource &getHostReadbackMemory();
 vk::MemoryResource &getDeviceLocalMemory();
 
 VkResult CreateShadersEXT(VkDevice device, uint32_t createInfoCount,

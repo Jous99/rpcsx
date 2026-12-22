@@ -789,8 +789,25 @@ struct CachedBuffer : Cache::Entry {
   }
 };
 
+// The pool of a host-visible buffer: readback (fast CPU reads) while it has
+// room, else the Resizable BAR one.
+static vk::MemoryResource &hostVisiblePool(bool &readback, std::size_t size) {
+  if (readback && !vk::getHostReadbackMemory().canAllocate(size)) {
+    readback = false;
+  }
+  return readback ? vk::getHostReadbackMemory() : vk::getHostVisibleMemory();
+}
+
 struct CachedHostVisibleBuffer : CachedBuffer {
   using CachedBuffer::update;
+
+  // In vk::getHostReadbackMemory(): the CPU reads it back fast.
+  bool readback = false;
+  // Written by the GPU while not in that memory: moved at its next use.
+  bool wantsReadback = false;
+  // The guest memory the buffer last matched, so flush() writes back only
+  // what the GPU changed.
+  std::vector<std::byte> shadow;
 
   // Last scheduler submission that may read this buffer on the GPU.
   Scheduler *gpuUseScheduler = nullptr;
@@ -813,17 +830,43 @@ struct CachedHostVisibleBuffer : CachedBuffer {
 
     hasDelayedFlush = false;
 
-    auto data =
-        buffer.getData() + range.beginAddress() - addressRange.beginAddress();
-    std::memcpy(target, data, range.size());
+    auto offset = range.beginAddress() - addressRange.beginAddress();
+    auto data = buffer.getData() + offset;
+
+    if (shadow.empty()) {
+      std::memcpy(target, data, range.size());
+    } else {
+      // Write back only the dwords the GPU changed since the buffer last
+      // matched guest memory. A buffer can span command buffers and shader
+      // code that the guest rewrote in the meantime: copying all of it, or
+      // whole 64-byte chunks, back put stale bytes there.
+      constexpr std::size_t kChunk = 64;
+      auto dst = static_cast<std::byte *>(target);
+      auto old = shadow.data() + offset;
+      for (std::size_t pos = 0; pos < range.size(); pos += kChunk) {
+        auto size = std::min(kChunk, range.size() - pos);
+        if (std::memcmp(data + pos, old + pos, size) == 0) {
+          continue;
+        }
+        for (auto at = pos; at < pos + size; at += 4) {
+          auto n = std::min<std::size_t>(4, pos + size - at);
+          if (std::memcmp(data + at, old + at, n) != 0) {
+            std::memcpy(dst + at, data + at, n);
+            std::memcpy(old + at, data + at, n);
+          }
+        }
+      }
+    }
 
     return false;
   }
 
   void update(rx::AddressRange range, void *from) {
-    auto data =
-        buffer.getData() + range.beginAddress() - addressRange.beginAddress();
-    std::memcpy(data, from, range.size());
+    auto offset = range.beginAddress() - addressRange.beginAddress();
+    std::memcpy(buffer.getData() + offset, from, range.size());
+    if (!shadow.empty()) {
+      std::memcpy(shadow.data() + offset, from, range.size());
+    }
   }
 
   bool release(Cache::Tag *tag, Access) override {
@@ -834,6 +877,7 @@ struct CachedHostVisibleBuffer : CachedBuffer {
     auto locked = expensive();
     tag->getCache()->trackWrite(addressRange, tagId, locked);
     hasDelayedFlush = true;
+    wantsReadback = !readback;
 
     if (locked) {
       return false;
@@ -1689,12 +1733,19 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
   if (it.get() == nullptr) {
     auto cached = std::make_shared<CachedHostVisibleBuffer>();
     cached->addressRange = range;
+    // What the GPU writes is copied back to guest memory by the CPU.
+    cached->readback = (access & Access::Write) == Access::Write;
     cached->buffer = vk::Buffer::Allocate(
-        vk::getHostVisibleMemory(), range.size(),
+        hostVisiblePool(cached->readback, range.size()), range.size(),
         VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
             VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    cached->shadow.resize(range.size());
+    if ((access & Access::Write) == Access::Write) {
+      cached->update(range,
+                     RemoteMemory{mParent->mVmId}.getPointer(range.beginAddress()));
+    }
 
     it.get() = std::move(cached);
   }
@@ -1702,6 +1753,34 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
   mStorage->mAcquiredMemoryResources.push_back(it.get());
 
   auto cached = static_cast<CachedHostVisibleBuffer *>(it->get());
+
+  if (cached->wantsReadback && !cached->isInUse() && !cached->inUseByGpu() &&
+      vk::getHostReadbackMemory().canAllocate(cached->addressRange.size())) {
+    // Written by the GPU after it was made for reads: its Resizable BAR
+    // memory reads back at ~25 MB/s, and copying ShellUI's buffers back
+    // several times a frame took the function bar down to 2 fps. Move it.
+    auto address = RemoteMemory{mParent->mVmId}.getPointer(
+        cached->addressRange.beginAddress());
+    cached->flush(address, cached->addressRange);
+
+    auto fresh = std::make_shared<CachedHostVisibleBuffer>();
+    fresh->addressRange = cached->addressRange;
+    fresh->tagId = cached->tagId;
+    fresh->readback = true;
+    fresh->buffer = vk::Buffer::Allocate(
+        vk::getHostReadbackMemory(), fresh->addressRange.size(),
+        VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+            VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+            VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+    fresh->shadow.resize(fresh->addressRange.size());
+    fresh->update(fresh->addressRange, address);
+
+    it.get() = fresh;
+    mStorage->mAcquiredMemoryResources.push_back(fresh);
+    cached = fresh.get();
+  }
+
   cached->acquire(this, access);
   auto addressRange = it.get()->addressRange;
 
@@ -1731,13 +1810,16 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
       if (Cache::asyncDraws() && copyOnWrite && cached->inUseByGpu()) {
         auto fresh = std::make_shared<CachedHostVisibleBuffer>();
         fresh->addressRange = addressRange;
+        fresh->readback = cached->readback;
         fresh->buffer = vk::Buffer::Allocate(
-            vk::getHostVisibleMemory(), addressRange.size(),
+            hostVisiblePool(fresh->readback, addressRange.size()),
+            addressRange.size(),
             VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
                 VK_BUFFER_USAGE_TRANSFER_DST_BIT |
                 VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        fresh->shadow.resize(addressRange.size());
 
         // Hand the acquisition over from the old entry to the fresh one.
         cached->acquiredTag = nullptr;

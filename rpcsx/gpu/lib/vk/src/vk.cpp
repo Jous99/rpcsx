@@ -9,6 +9,7 @@
 
 vk::Context *vk::context;
 static vk::MemoryResource g_hostVisibleMemory;
+static vk::MemoryResource g_hostReadbackMemory;
 static vk::MemoryResource g_deviceLocalMemory;
 
 void vk::verifyFailed(VkResult result, const char *message) {
@@ -784,6 +785,7 @@ vk::Context::findPhysicalMemoryTypeIndex(std::uint32_t typeBits,
 }
 
 vk::MemoryResource &vk::getHostVisibleMemory() { return g_hostVisibleMemory; }
+vk::MemoryResource &vk::getHostReadbackMemory() { return g_hostReadbackMemory; }
 vk::MemoryResource &vk::getDeviceLocalMemory() { return g_deviceLocalMemory; }
 
 static auto importDeviceVkProc(VkDevice device, const char *name) {

@@ -210,6 +210,9 @@ static vk::Context createVkContext(Device *device) {
 
   vk::getHostVisibleMemory().initHostVisible(
       std::min(hostVisibleMemoryTotalSize / 2, VkDeviceSize{1} * 1024 * 1024 * 1024));
+  vk::getHostReadbackMemory().initHostVisible(
+      std::min(hostVisibleMemoryTotalSize / 4, VkDeviceSize{512} * 1024 * 1024),
+      true);
   vk::getDeviceLocalMemory().initDeviceLocal(
       std::min(localMemoryTotalSize / 4, VkDeviceSize{4} * 1024 * 1024 * 1024));
 
