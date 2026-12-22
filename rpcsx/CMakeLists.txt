@@ -83,6 +83,7 @@ if((LINUX OR WIN32) AND WITH_PS4)
     ops.cpp
     linker.cpp
     io-device.cpp
+    inet-socket.cpp
     vfs.cpp
     ipmi.cpp
     fault.cpp
@@ -105,7 +106,7 @@ if((LINUX OR WIN32) AND WITH_PS4)
       host/windows/thread.cpp
     )
     # Stack traces name host frames with DbgHelp.
-    target_link_libraries(rpcsx PRIVATE dbghelp ws2_32 ole32 winmm)
+    target_link_libraries(rpcsx PRIVATE dbghelp ws2_32 iphlpapi ole32 winmm)
     # Reserves guest memory before the C runtime starts (see entry.cpp).
     target_link_options(rpcsx PRIVATE "LINKER:/ENTRY:rpcsxEntry")
     # Guest syscalls run on the host stack of their thread (see

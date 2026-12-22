@@ -650,7 +650,7 @@ SysResult sys_posix_fadvise(Thread *thread, sint fd, off_t offset, off_t len,
 
 SysResult sys_netcontrol(Thread *thread, sint fd, uint op, ptr<void> buf,
                          uint nbuf);
-SysResult sys_netabort(Thread *thread /* TODO */);
+SysResult sys_netabort(Thread *thread, sint fd, sint flags);
 SysResult sys_netgetsockinfo(Thread *thread /* TODO */);
 SysResult sys_socketex(Thread *thread, ptr<const char> name, sint domain,
                        sint type, sint protocol);

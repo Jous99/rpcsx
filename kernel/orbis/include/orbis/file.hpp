@@ -53,6 +53,11 @@ struct FileOps {
                       std::uint32_t *addressLen, Thread *thread) = nullptr;
   ErrorCode (*connect)(orbis::File *file, SocketAddress *address,
                        std::uint32_t addressLen, Thread *thread) = nullptr;
+  ErrorCode (*getsockname)(orbis::File *file, SocketAddress *address,
+                           std::uint32_t *addressLen, bool peer,
+                           Thread *thread) = nullptr;
+  // Makes the calls blocked on the socket return EINTR.
+  ErrorCode (*netabort)(orbis::File *file, Thread *thread) = nullptr;
   ErrorCode (*sendto)(orbis::File *file, const void *buf, size_t len,
                       sint flags, caddr_t to, sint tolen,
                       Thread *thread) = nullptr;

@@ -1,0 +1,61 @@
+// c++ -std=c++23 -I.. inet-packets-test.cpp && ./a.out
+
+#undef NDEBUG
+#include "inet-packets.hpp"
+#include <cassert>
+#include <cstdio>
+
+using Bytes = std::vector<std::uint8_t>;
+
+static Bytes dhcp(std::initializer_list<std::uint8_t> options) {
+  Bytes packet(240);
+  packet[0] = 1;
+  packet[4] = 0xaa; // transaction id
+  packet[28] = 0x02; // MAC
+  packet[236] = 99, packet[237] = 130, packet[238] = 83, packet[239] = 99;
+  packet.insert(packet.end(), options);
+  packet.push_back(255);
+  return packet;
+}
+
+static Bytes dns(std::initializer_list<std::string_view> labels) {
+  Bytes packet{0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0};
+  for (auto label : labels) {
+    packet.push_back(std::uint8_t(label.size()));
+    packet.insert(packet.end(), label.begin(), label.end());
+  }
+  packet.insert(packet.end(), {0, 0, 1, 0, 1});
+  packet.insert(packet.end(), 16, 0xcc); // answer
+  return packet;
+}
+
+int main() {
+  inet::DhcpLease lease{.address = 0x0a00a8c0,
+                        .netmask = 0x00ffffff,
+                        .gateway = 0x0100a8c0,
+                        .dns = {0x0100a8c0, 0}};
+
+  auto offer = inet::makeDhcpReply(dhcp({53, 1, 1}), lease);
+  assert(offer.size() >= 300 && offer[0] == 2 && offer[4] == 0xaa);
+  assert(offer[28] == 2 && offer[16] == 0xc0 && offer[242] == 2);
+  auto ack =
+      inet::makeDhcpReply(dhcp({53, 1, 3, 50, 4, 0xc0, 0xa8, 0, 10}), lease);
+  assert(ack[242] == 5);
+  auto nak =
+      inet::makeDhcpReply(dhcp({53, 1, 3, 50, 4, 10, 0, 0, 10}), lease);
+  assert(nak[242] == 6 && nak[16] == 0);
+  assert(inet::makeDhcpReply(dhcp({53, 1, 7}), lease).empty()); // release
+  assert(inet::makeDhcpReply(dhcp({53, 200}), lease).empty());  // truncated
+  assert(inet::makeDhcpReply(Bytes(10), lease).empty());
+
+  auto blocked = dns({"ENA", "net", "playstation", "net"});
+  auto size = inet::filterDnsReply(blocked);
+  assert(size == blocked.size() - 16);
+  assert((blocked[3] & 0xf) == 3 && blocked[7] == 0);
+
+  auto allowed = dns({"notplaystation", "net"});
+  assert(inet::filterDnsReply(allowed) == allowed.size() && allowed[7] == 1);
+  Bytes truncated(blocked.begin(), blocked.begin() + 20);
+  assert(inet::filterDnsReply(truncated) == truncated.size());
+  std::puts("ok");
+}

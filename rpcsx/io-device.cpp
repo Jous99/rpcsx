@@ -1,4 +1,5 @@
 #include "io-device.hpp"
+#include "inet-socket.hpp"
 #include "orbis/KernelAllocator.hpp"
 #include "orbis/SocketAddress.hpp"
 #include "orbis/file.hpp"
@@ -12,6 +13,7 @@
 #include "vm.hpp"
 #include "rpcsx/host/File.hpp"
 #include "rpcsx/host/Memory.hpp"
+#include "rpcsx/host/Network.hpp"
 #include "rpcsx/host/Socket.hpp"
 #include <algorithm>
 #include <cctype>
@@ -34,21 +36,6 @@ struct HostFile : orbis::File {
 
   ~HostFile() {
     if (hostFd > 0 && closeOnExit) {
-      rpcsx::host::closeFile(hostFd);
-    }
-  }
-};
-
-struct SocketFile : orbis::File {
-  orbis::kstring name;
-  int dom = -1;
-  int type = -1;
-  int prot = -1;
-
-  orbis::kmap<int, orbis::kvector<std::byte>> options;
-
-  ~SocketFile() {
-    if (hostFd > 0) {
       rpcsx::host::closeFile(hostFd);
     }
   }
@@ -513,20 +500,10 @@ static orbis::ErrorCode host_truncate(orbis::File *file, std::uint64_t len,
   return {};
 }
 
-// Networking is not emulated: report a wired interface that is up but has
-// no link (cable unplugged), consistently, instead of leaving the guest's
-// output buffers untouched (ShellCore's SceNetCtl then read stack garbage as
-// the link state). RPCSX_NET_LINK=up reports a link instead.
-static bool netLinkUp() {
-  static const bool up = [] {
-    auto value = std::getenv("RPCSX_NET_LINK");
-    return value != nullptr && std::string_view(value) == "up";
-  }();
-  return up;
-}
-
-static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
-                                     void *argp, orbis::Thread *thread) {
+// Interface controls: a wired interface that is up, and has a link while the
+// host has a network.
+orbis::ErrorCode socketIoctl(orbis::File *file, std::uint64_t request,
+                             void *argp, orbis::Thread *thread) {
   auto soc = static_cast<SocketFile *>(file);
 
   switch (request) {
@@ -534,11 +511,35 @@ static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
     constexpr std::uint16_t kIffUp = 0x1, kIffBroadcast = 0x2,
                             kIffRunning = 0x40, kIffMulticast = 0x8000;
     std::uint16_t flags = kIffUp | kIffBroadcast | kIffMulticast;
-    if (netLinkUp()) {
+    if (rpcsx::host::isNetworkLinkUp()) {
       flags |= kIffRunning;
     }
     return orbis::uwrite(
         orbis::ptr<std::uint16_t>(static_cast<std::byte *>(argp) + 16), flags);
+  }
+
+  case 0xc0206921:   // SIOCGIFADDR
+  case 0xc0206923:   // SIOCGIFBRDADDR
+  case 0xc0206925: { // SIOCGIFNETMASK
+    auto network = rpcsx::host::getNetworkInfo();
+    if (!network) {
+      return orbis::ErrorCode::ADDRNOTAVAIL;
+    }
+    std::uint32_t address = request == 0xc0206921 ? network->address
+                            : request == 0xc0206925
+                                ? network->netmask
+                                : network->address | ~network->netmask;
+    std::uint8_t result[16]{sizeof(result), 2};
+    std::memcpy(result + 4, &address, sizeof(address));
+    return orbis::uwriteRaw(static_cast<std::byte *>(argp) + 16, result,
+                            sizeof(result));
+  }
+
+  case 0xc0206933: { // SIOCGIFMTU
+    auto network = rpcsx::host::getNetworkInfo();
+    return orbis::uwrite(
+        orbis::ptr<std::int32_t>(static_cast<std::byte *>(argp) + 16),
+        std::int32_t(network ? network->mtu : 1500));
   }
 
   case 0x80206910: { // SIOCSIFFLAGS
@@ -593,7 +594,7 @@ static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
 
     if (control.cmd == 0x40200001 && control.len >= 4) {
       // sceNetConfigEtherGetLinkMode: bit 0 = link up.
-      std::uint32_t mode = netLinkUp() ? 1 : 0;
+      std::uint32_t mode = rpcsx::host::isNetworkLinkUp() ? 1 : 0;
       ORBIS_LOG_WARNING("socket ioctl: ether link mode", control.name, mode);
       return orbis::uwrite(orbis::ptr<std::uint32_t>(control.buf), mode);
     }
@@ -848,7 +849,7 @@ static const orbis::FileOps hostOps = {
 };
 
 static const orbis::FileOps socketOps = {
-    .ioctl = socket_ioctl,
+    .ioctl = socketIoctl,
     .read = socket_read,
     .write = socket_write,
     .poll = socket_poll,
@@ -887,6 +888,10 @@ orbis::ErrorCode createSocket(rx::Ref<orbis::File> *file, orbis::kstring name,
   // ORBIS_LOG_ERROR(__FUNCTION__, name, dom, type, prot);
   // *file = orbis::createPipe();
   // return {};
+  if (dom == 2 && (type == 1 || type == 2)) {
+    return createInetSocket(file, std::move(name), type, prot);
+  }
+
   int fd = -1;
 
   // AF_UNIX stream sockets are backed by host sockets where the host has them;

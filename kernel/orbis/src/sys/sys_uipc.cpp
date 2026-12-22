@@ -65,7 +65,8 @@ orbis::SysResult orbis::sys_accept(Thread *thread, sint s,
   }
 
   if (auto accept = file->ops->accept) {
-    return accept(file.get(), from, fromlenaddr, thread);
+    return SysResult::notAnError(
+        accept(file.get(), from, fromlenaddr, thread));
   }
 
   return ErrorCode::NOTSUP;
@@ -79,7 +80,8 @@ orbis::SysResult orbis::sys_connect(Thread *thread, sint s, caddr_t name,
   }
 
   if (auto connect = file->ops->connect) {
-    return connect(file.get(), ptr<SocketAddress>(name), namelen, thread);
+    return SysResult::notAnError(
+        connect(file.get(), ptr<SocketAddress>(name), namelen, thread));
   }
 
   return ErrorCode::NOTSUP;
@@ -117,7 +119,8 @@ orbis::SysResult orbis::sys_sendto(Thread *thread, sint s, caddr_t buf,
   }
 
   if (auto sendto = file->ops->sendto) {
-    return sendto(file.get(), buf, len, flags, to, tolen, thread);
+    return SysResult::notAnError(
+        sendto(file.get(), buf, len, flags, to, tolen, thread));
   }
 
   // A connected socket (SceSysCore's socket pairs to its daemons) sends as
@@ -130,6 +133,15 @@ orbis::SysResult orbis::sys_sendto(Thread *thread, sint s, caddr_t buf,
 }
 orbis::SysResult orbis::sys_sendmsg(Thread *thread, sint s,
                                     ptr<struct msghdr> msg, sint flags) {
+  auto file = thread->tproc->fileDescriptors.get(s);
+  if (file == nullptr) {
+    return ErrorCode::BADF;
+  }
+
+  if (auto sendmsg = file->ops->sendmsg) {
+    return SysResult::notAnError(sendmsg(file.get(), msg, flags, thread));
+  }
+
   return ErrorCode::NOSYS;
 }
 orbis::SysResult orbis::sys_recvfrom(Thread *thread, sint s, caddr_t buf,
@@ -156,7 +168,7 @@ orbis::SysResult orbis::sys_recvmsg(Thread *thread, sint s,
   }
 
   if (auto recvmsg = file->ops->recvmsg) {
-    return recvmsg(file.get(), msg, flags, thread);
+    return SysResult::notAnError(recvmsg(file.get(), msg, flags, thread));
   }
 
   return ErrorCode::NOTSUP;
@@ -205,13 +217,30 @@ orbis::SysResult orbis::sys_getsockopt(Thread *thread, sint s, sint level,
 orbis::SysResult orbis::sys_getsockname(Thread *thread, sint fdes,
                                         ptr<SocketAddress> asa,
                                         ptr<uint32_t> alen) {
-  // return uwrite<uint32_t>(alen, sizeof(SockAddr));
+  auto file = thread->tproc->fileDescriptors.get(fdes);
+  if (file == nullptr) {
+    return ErrorCode::BADF;
+  }
+
+  if (auto getsockname = file->ops->getsockname) {
+    return getsockname(file.get(), asa, alen, false, thread);
+  }
+
   ORBIS_LOG_TODO(__FUNCTION__);
   return {};
 }
 orbis::SysResult orbis::sys_getpeername(Thread *thread, sint fdes,
                                         ptr<SocketAddress> asa,
                                         ptr<uint32_t> alen) {
+  auto file = thread->tproc->fileDescriptors.get(fdes);
+  if (file == nullptr) {
+    return ErrorCode::BADF;
+  }
+
+  if (auto getsockname = file->ops->getsockname) {
+    return getsockname(file.get(), asa, alen, true, thread);
+  }
+
   return ErrorCode::NOSYS;
 }
 orbis::SysResult orbis::sys_sendfile(Thread *thread, sint fd, sint s,

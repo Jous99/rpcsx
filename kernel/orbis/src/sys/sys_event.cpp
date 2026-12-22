@@ -1,6 +1,7 @@
 #include "KernelAllocator.hpp"
 #include "KernelContext.hpp"
 #include "rpcsx/host/File.hpp"
+#include "rpcsx/host/Socket.hpp"
 #include "sys/sysproto.hpp"
 
 #include "thread/Process.hpp"
@@ -305,6 +306,18 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
 
             if (note.enabled && note.triggered) {
               result.push_back(note.event);
+
+              // Bytes to read, and whether the peer closed the connection.
+              if (note.event.filter == kEvFiltRead &&
+                  note.file->hostFd >= 0) {
+                if (auto state =
+                        rpcsx::host::socketReadState(note.file->hostFd)) {
+                  result.back().data = state->available;
+                  if (state->closed) {
+                    result.back().flags |= kEvEof;
+                  }
+                }
+              }
 
               // Display and graphics core events are edge triggered (the
               // 0x84 clock event is re-armed every vblank by the GPU), and so

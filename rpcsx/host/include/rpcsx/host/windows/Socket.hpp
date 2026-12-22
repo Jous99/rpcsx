@@ -10,6 +10,8 @@
 #include "rpcsx/host/File.hpp"
 #include <winsock2.h>
 #include <afunix.h>
+#include <mstcpip.h>
+#include <ws2tcpip.h>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -69,6 +71,21 @@ inline int errnoFromWinsock(int error) {
     return ECONNREFUSED;
   case WSAENAMETOOLONG:
     return ENAMETOOLONG;
+  case WSAESHUTDOWN:
+    return EPIPE;
+  case WSAENETUNREACH:
+    return ENETUNREACH;
+  case WSAENETRESET:
+    return ENETRESET;
+  case WSAEHOSTUNREACH:
+  case WSAEHOSTDOWN:
+    return EHOSTUNREACH;
+  case WSAEDESTADDRREQ:
+    return EDESTADDRREQ;
+  case WSAENOPROTOOPT:
+    return ENOPROTOOPT;
+  case WSAEPROTONOSUPPORT:
+    return EPROTONOSUPPORT;
   default:
     return EIO;
   }
@@ -275,5 +292,72 @@ inline std::int64_t getSocketPeerProcessId(int hostFd) {
     return -1;
   }
   return pid;
+}
+
+namespace detail {
+inline constexpr int kSendFlags = 0;
+
+inline void setErrnoFromSocket() { setErrnoFromWinsock(); }
+
+inline int prepareInetSocket(SOCKET socket, bool stream) {
+  u_long nonBlocking = 1;
+  ioctlsocket(socket, FIONBIO, &nonBlocking);
+  if (!stream) {
+    // Otherwise an ICMP "port unreachable" makes later receives fail, which
+    // does not happen to unconnected sockets on the guest.
+    BOOL report = FALSE;
+    DWORD size = 0;
+    constexpr DWORD kUdpConnReset = _WSAIOW(IOC_VENDOR, 12);
+    WSAIoctl(socket, kUdpConnReset, &report, sizeof(report), nullptr, 0,
+             &size, nullptr, nullptr);
+  }
+  return wrapSocket(socket);
+}
+
+inline bool pollSocket(int hostFd, bool write, int timeoutMs) {
+  WSAPOLLFD entry{};
+  entry.fd = toSocket(hostFd);
+  entry.events = write ? POLLWRNORM : POLLRDNORM;
+  return WSAPoll(&entry, 1, timeoutMs) > 0;
+}
+
+inline bool isSocket(int hostFd) {
+  if (hostFd >= kSharedMemoryFdBase) {
+    return false;
+  }
+  int type = 0;
+  int length = sizeof(type);
+  return ::getsockopt(toSocket(hostFd), SOL_SOCKET, SO_TYPE,
+                      reinterpret_cast<char *>(&type), &length) == 0;
+}
+
+inline std::int64_t socketBytesAvailable(int hostFd) {
+  u_long count = 0;
+  return ioctlsocket(toSocket(hostFd), FIONREAD, &count) == 0
+             ? std::int64_t(count)
+             : -1;
+}
+} // namespace detail
+
+inline int createInetSocket(bool stream) {
+  if (!detail::startWinsock()) {
+    errno = ENOSYS;
+    return -1;
+  }
+  auto socket = WSASocketW(AF_INET, stream ? SOCK_STREAM : SOCK_DGRAM, 0,
+                           nullptr, 0, WSA_FLAG_OVERLAPPED);
+  if (socket == INVALID_SOCKET) {
+    detail::setErrnoFromWinsock();
+    return -1;
+  }
+  return detail::prepareInetSocket(socket, stream);
+}
+
+inline int takeSocketError(int hostFd) {
+  int error = 0;
+  int length = sizeof(error);
+  ::getsockopt(detail::toSocket(hostFd), SOL_SOCKET, SO_ERROR,
+               reinterpret_cast<char *>(&error), &length);
+  return error == 0 ? 0 : detail::errnoFromWinsock(error);
 }
 } // namespace rpcsx::host

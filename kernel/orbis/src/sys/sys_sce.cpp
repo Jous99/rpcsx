@@ -22,6 +22,7 @@
 #include "module/ModuleInfoEx.hpp"
 #include "orbis/time.hpp"
 #include "osem.hpp"
+#include "rpcsx/host/Network.hpp"
 #include "rpcsx/host/Thread.hpp"
 #include "rpcsx/host/Time.hpp"
 #include "sys/sysproto.hpp"
@@ -50,6 +51,7 @@ struct NetEventState {
   struct Socket {
     std::uint64_t pending = 0;
     std::chrono::steady_clock::time_point lastLinkReport{};
+    bool linkReportedDown = false;
     // Emitter of the event socket file, so kevent sees it readable while
     // events are pending (libSceNet's WaitCB blocks on that, and SceNetCtl
     // handles requests such as "connect" only between waits).
@@ -63,13 +65,7 @@ struct NetEventState {
 // While there is no link, remind event sockets of it periodically: SceNetCtl
 // only turns "link down" into a "cable unplugged" error while it is
 // connecting, which starts long after the interface was brought up.
-bool netLinkDown() {
-  static const bool down = [] {
-    auto value = std::getenv("RPCSX_NET_LINK");
-    return value == nullptr || std::string_view(value) != "up";
-  }();
-  return down;
-}
+bool netLinkDown() { return !rpcsx::host::isNetworkLinkUp(); }
 
 NetEventState &netEvents() {
   static NetEventState state;
@@ -94,8 +90,8 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
                                        ptr<void> buf, uint nbuf) {
   ORBIS_LOG_TODO(__FUNCTION__, fd, op, buf, nbuf);
 
-  // Networking is not emulated beyond the events SceNetCtl needs to reach a
-  // conclusion (see netevent.hpp). RPCSX_NETCONTROL_FAIL=1 reports the
+  // Only the events SceNetCtl needs to reach a conclusion are emulated (see
+  // netevent.hpp). RPCSX_NETCONTROL_FAIL=1 reports the
   // network device as absent instead.
   static const bool fail = [] {
     auto value = std::getenv("RPCSX_NETCONTROL_FAIL");
@@ -140,9 +136,13 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
       if (it != state.sockets.end()) {
         mask = std::exchange(it->second.pending, 0);
         auto now = std::chrono::steady_clock::now();
-        if (netLinkDown() && it->second.ifindex == kNetEth0Index &&
+        bool down = netLinkDown();
+        // Also report the cable being plugged back in, once.
+        if ((down || it->second.linkReportedDown) &&
+            it->second.ifindex == kNetEth0Index &&
             now - it->second.lastLinkReport >= std::chrono::seconds(1)) {
           it->second.lastLinkReport = now;
+          it->second.linkReportedDown = down;
           // Report it on the next fetch and make the socket readable so a
           // blocked WaitCB returns.
           it->second.pending |= kNetEventEtherLinkChange;
@@ -164,7 +164,16 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
 
   return {};
 }
-orbis::SysResult orbis::sys_netabort(Thread *thread /* TODO */) {
+orbis::SysResult orbis::sys_netabort(Thread *thread, sint fd, sint flags) {
+  auto file = thread->tproc->fileDescriptors.get(fd);
+  if (file == nullptr) {
+    return ErrorCode::BADF;
+  }
+
+  if (auto netabort = file->ops->netabort) {
+    return netabort(file.get(), thread);
+  }
+
   return ErrorCode::NOSYS;
 }
 orbis::SysResult orbis::sys_netgetsockinfo(Thread *thread /* TODO */) {
