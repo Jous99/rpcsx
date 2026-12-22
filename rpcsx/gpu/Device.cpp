@@ -1405,6 +1405,10 @@ void Device::waitForIdle() {
     if (allProcessed) {
       break;
     }
+
+    // The GPU process drains the rings; spinning here took a whole core
+    // from it and from the guest.
+    std::this_thread::yield();
   }
 }
 
