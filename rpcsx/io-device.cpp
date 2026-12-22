@@ -593,8 +593,9 @@ orbis::ErrorCode socketIoctl(orbis::File *file, std::uint64_t request,
         orbis::uread(control, orbis::ptr<IfControl>(argp)));
 
     if (control.cmd == 0x40200001 && control.len >= 4) {
-      // sceNetConfigEtherGetLinkMode: bit 0 = link up.
-      std::uint32_t mode = rpcsx::host::isNetworkLinkUp() ? 1 : 0;
+      // sceNetConfigEtherGetLinkMode: 0x1 link up, 0x2 full duplex, 0x40
+      // 1000 Mbit/s.
+      std::uint32_t mode = rpcsx::host::isNetworkLinkUp() ? 0x43 : 0;
       ORBIS_LOG_WARNING("socket ioctl: ether link mode", control.name, mode);
       return orbis::uwrite(orbis::ptr<std::uint32_t>(control.buf), mode);
     }

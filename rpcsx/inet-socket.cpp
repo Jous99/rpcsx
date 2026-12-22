@@ -7,6 +7,7 @@
 
 #include "inet-socket.hpp"
 #include "inet-packets.hpp"
+#include "orbis/netevent.hpp"
 #include "io-device.hpp"
 #include "orbis/SocketAddress.hpp"
 #include "orbis/thread/Process.hpp"
@@ -60,6 +61,7 @@ constexpr int kSoSceReceiveTimeout = 0x1106;
 constexpr int kSoSceAcceptTimeout = 0x1107;
 constexpr int kSoSceConnectTimeout = 0x1108;
 constexpr int kSoNonBlocking = 0x1200;
+constexpr int kIpReceiveInterface = 20; // level 0
 
 constexpr std::size_t kMaxPacket = 0x10000;
 constexpr std::uint32_t kLoopback = std::endian::native == std::endian::little
@@ -557,7 +559,37 @@ orbis::ErrorCode inet_recvmsg(orbis::File *file, orbis::msghdr *msg,
   if (message.name != nullptr) {
     ORBIS_RET_ON_ERROR(writeAddress(source, message.name, message.namelen));
   }
-  message.controllen = 0;
+
+  // IP_RECVIF: the interface the datagram came in on. libSceNet ignores DHCP
+  // answers without it.
+  struct ReceivedInterface {
+    std::uint32_t len = sizeof(ReceivedInterface);
+    std::int32_t level = 0;
+    std::int32_t type = kIpReceiveInterface;
+    std::uint32_t padding = 0;
+    std::uint8_t addressLen = 8; // sockaddr_dl without its data
+    std::uint8_t family = 18;    // AF_LINK
+    std::uint16_t index = orbis::kNetEth0Index;
+    std::uint32_t unused = 0;
+  } control;
+  static_assert(sizeof(control) == 24);
+
+  bool wantsInterface = false;
+  {
+    std::lock_guard lock(file->mtx);
+    auto option = toInet(file)->options.find(kIpReceiveInterface);
+    wantsInterface =
+        option != toInet(file)->options.end() && !option->second.empty() &&
+        option->second[0] != std::byte{};
+  }
+  if (wantsInterface && message.control != nullptr &&
+      message.controllen >= sizeof(control)) {
+    ORBIS_RET_ON_ERROR(
+        orbis::uwriteRaw(message.control, &control, sizeof(control)));
+    message.controllen = sizeof(control);
+  } else {
+    message.controllen = 0;
+  }
   message.flags = truncated ? kMsgTrunc : 0;
   ORBIS_RET_ON_ERROR(orbis::uwrite(orbis::ptr<orbis::msghdr>(msg), message));
   thread->retval[0] = received;

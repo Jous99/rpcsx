@@ -162,6 +162,13 @@ orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
     return {};
   }
 
+  // SceNetCtl asks for the state of the cable right before it waits for the
+  // link; the event sent with the interface coming up is too early for it.
+  if (op == 0x20000010) {
+    netQueueEvent(pid, kNetEventEtherLinkChange, fd);
+    return {};
+  }
+
   // Settings SceNetCtl stores (0x2......) and libSceNet reads in any process:
   // the DNS servers (0x2, {u32 dns[2], u32 flags, ...}), their IPv6
   // counterpart (0x101) and others whose layout is not known. What was never
@@ -245,7 +252,9 @@ orbis::SysResult orbis::sys_socketclose(Thread *thread, sint fd) {
 orbis::SysResult orbis::sys_netgetiflist(Thread *thread, ptr<void> buf,
                                          uint32_t count) {
   // Interface list read by libSceNet (0x1e0-byte entries: name at +0x00,
-  // kernel interface index at +0x20). It returned no interfaces, so SceNetCtl
+  // kernel interface index at +0x20, address, destination, broadcast and
+  // netmask from +0x28, flags at +0x48, type at +0x4c, MAC at +0x50). It
+  // returned no interfaces, so SceNetCtl
   // never registered its eth0/wlan0 event callbacks and never checked the
   // cable. Report loopback and one wired interface (no Wi-Fi).
   struct Interface {
@@ -264,6 +273,27 @@ orbis::SysResult orbis::sys_netgetiflist(Thread *thread, ptr<void> buf,
       std::array<std::byte, kEntrySize> entry{};
       std::memcpy(entry.data(), iface.name, std::strlen(iface.name));
       std::memcpy(entry.data() + 0x20, &iface.index, sizeof(iface.index));
+      if (iface.index == kNetEth0Index) {
+        constexpr std::uint32_t kTypeEthernet = 1;
+        // up, broadcast, multicast; running and used for the internet
+        std::uint32_t flags = 0x8803;
+        rpcsx::host::NetworkInfo network{.mac = {0x02, 0, 0, 0, 0, 0x01}};
+        if (auto info = rpcsx::host::getNetworkInfo();
+            info && rpcsx::host::isNetworkLinkUp()) {
+          network = *info;
+          flags |= 0x01000040;
+        }
+        std::uint32_t addresses[] = {network.address, 0,
+                                     network.address | ~network.netmask,
+                                     network.netmask};
+        if (network.address != 0) {
+          std::memcpy(entry.data() + 0x28, addresses, sizeof(addresses));
+        }
+        std::memcpy(entry.data() + 0x48, &flags, sizeof(flags));
+        std::memcpy(entry.data() + 0x4c, &kTypeEthernet, sizeof(kTypeEthernet));
+        std::memcpy(entry.data() + 0x50, network.mac.data(),
+                    network.mac.size());
+      }
       ORBIS_RET_ON_ERROR(uwriteRaw(
           ptr<std::byte>(static_cast<std::byte *>(buf) + written * kEntrySize),
           entry.data(), entry.size()));
