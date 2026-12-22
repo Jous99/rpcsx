@@ -1645,8 +1645,18 @@ Cache::Tag::findShader(const ShaderKey &key, const ShaderKey *dependedKey) {
       rx::AddressRange::fromBeginSize(key.address, sizeof(std::uint64_t));
 
   auto result = mParent->getInSyncEntry(EntryType::Shader, magicRange);
-  if (result == nullptr) {
-    return {};
+  bool inSync = result != nullptr;
+  if (!inSync) {
+    // Out of sync only means something was tracked over the shader's range
+    // since (the function bar does it every frame). The shader is still good
+    // if the memory it read is unchanged, which is checked below anyway;
+    // converting and creating it again takes 10-500 ms.
+    auto &table = mParent->getTable(EntryType::Shader);
+    auto it = table.queryArea(magicRange.beginAddress());
+    if (it == table.end() || !it.range().contains(magicRange)) {
+      return {};
+    }
+    result = it.get();
   }
 
   std::uint64_t magic;
@@ -1671,6 +1681,10 @@ Cache::Tag::findShader(const ShaderKey &key, const ShaderKey *dependedKey) {
     }
   }
 
+  if (!inSync) {
+    mParent->trackUpdate(EntryType::Shader, result->addressRange, result,
+                         getReadId(), true);
+  }
   return result;
 }
 
