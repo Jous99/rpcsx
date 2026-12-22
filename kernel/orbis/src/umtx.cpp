@@ -505,6 +505,7 @@ orbis::ErrorCode orbis::umtx_rw_rdlock(Thread *thread, ptr<urwlock> rwlock,
     wrflags |= kUrwLockWriteWaiters;
   }
 
+  ErrorCode result{};
   while (true) {
     auto state = rwlock->state.load(std::memory_order::relaxed);
     while ((state & wrflags) == 0) {
@@ -515,6 +516,12 @@ orbis::ErrorCode orbis::umtx_rw_rdlock(Thread *thread, ptr<urwlock> rwlock,
       if (rwlock->state.compare_exchange_strong(state, state + 1)) {
         return {};
       }
+    }
+
+    // A timeout or an interrupt ends the wait, as in FreeBSD: the loop
+    // waited again with the whole timeout instead.
+    if (result != ErrorCode{}) {
+      return result;
     }
 
     while ((state & wrflags) && !(state & kUrwLockReadWaiters)) {
@@ -529,8 +536,6 @@ orbis::ErrorCode orbis::umtx_rw_rdlock(Thread *thread, ptr<urwlock> rwlock,
     }
 
     ++rwlock->blocked_readers;
-
-    ErrorCode result{};
 
     while (state & wrflags) {
       auto node = chain.enqueue(key, thread);
@@ -580,15 +585,12 @@ orbis::ErrorCode orbis::umtx_rw_rdlock(Thread *thread, ptr<urwlock> rwlock,
     }
 
     if (--rwlock->blocked_readers == 0) {
-      while (true) {
-        if (!rwlock->state.compare_exchange_weak(
-                state, state & ~kUrwLockReadWaiters)) {
-          break;
-        }
+      state = rwlock->state.load(std::memory_order::relaxed);
+      while (!rwlock->state.compare_exchange_weak(
+          state, state & ~kUrwLockReadWaiters)) {
       }
     }
   }
-  return {};
 }
 
 orbis::ErrorCode orbis::umtx_rw_wrlock(Thread *thread, ptr<urwlock> rwlock,
@@ -603,9 +605,15 @@ orbis::ErrorCode orbis::umtx_rw_wrlock(Thread *thread, ptr<urwlock> rwlock,
   ErrorCode error = {};
   while (true) {
     auto state = rwlock->state.load(std::memory_order::relaxed);
+    // A failed compare-exchange means the state changed: look again. The
+    // tests here were inverted: losing that race returned success without
+    // the lock, and the waiters loop below then slept without WRITE_WAITERS,
+    // so the guest's unlock (done in user space while no waiter bit is set)
+    // never woke the writer (ShellUI's main thread was found asleep here in
+    // a boot that hung).
     while (!(state & kUrwLockWriteOwner) && (state & kUrwLockMaxReaders) == 0) {
-      if (!rwlock->state.compare_exchange_strong(state,
-                                                 state | kUrwLockWriteOwner)) {
+      if (rwlock->state.compare_exchange_strong(state,
+                                                state | kUrwLockWriteOwner)) {
         return {};
       }
     }
@@ -624,7 +632,7 @@ orbis::ErrorCode orbis::umtx_rw_wrlock(Thread *thread, ptr<urwlock> rwlock,
     while (
         ((state & kUrwLockWriteOwner) || (state & kUrwLockMaxReaders) != 0) &&
         (state & kUrwLockWriteWaiters) == 0) {
-      if (!rwlock->state.compare_exchange_strong(
+      if (rwlock->state.compare_exchange_strong(
               state, state | kUrwLockWriteWaiters)) {
         break;
       }
