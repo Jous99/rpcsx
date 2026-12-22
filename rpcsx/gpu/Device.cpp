@@ -88,7 +88,7 @@ static vk::Context createVkContext(Device *device) {
     // (and reserved it early, as guest processes do): those stay the host's.
     auto used = rx::mem::reserveAvailable(
         reinterpret_cast<void *>(orbis::kMinAddress +
-                                 orbis::kMaxAddress * process),
+                                 RemoteMemory::windowBase(process)),
         orbis::kMaxAddress - orbis::kMinAddress);
     for (auto [begin, end] : used) {
       std::println(stderr, "GPU: {:#x}-{:#x} is used by the host", begin,
@@ -98,7 +98,7 @@ static vk::Context createVkContext(Device *device) {
 #endif
     if (!rx::mem::reserve(
             reinterpret_cast<void *>(orbis::kMinAddress +
-                                     orbis::kMaxAddress * process),
+                                     RemoteMemory::windowBase(process)),
             orbis::kMaxAddress - orbis::kMinAddress)) {
       rx::die("failed to reserve userspace memory");
     }
@@ -778,7 +778,7 @@ void Device::unmapProcess(std::uint32_t pid) {
     }
   }
 
-  auto startAddress = static_cast<std::uint64_t>(process.vmId) << 40;
+  auto startAddress = RemoteMemory::windowBase(process.vmId);
   auto size = static_cast<std::uint64_t>(1) << 40;
 
   startAddress += orbis::kMinAddress;

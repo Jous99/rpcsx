@@ -58,9 +58,22 @@ struct ProcessInfo {
 struct RemoteMemory {
   int vmId;
 
+  // The GPU process maps the memory of guest process vmId at windowBase(vmId).
+  // On Windows the first TiBs hold the host's heaps, placed at random before
+  // rpcsx can reserve anything, and a guest mapping that landed on one aborted
+  // the GPU process; there the windows start at 64 TiB.
+#ifdef _WIN32
+  static constexpr std::uint64_t kFirstWindow = 64;
+#else
+  static constexpr std::uint64_t kFirstWindow = 0;
+#endif
+
+  static std::uint64_t windowBase(int vmId) {
+    return (static_cast<std::uint64_t>(vmId) + kFirstWindow) << 40;
+  }
+
   template <typename T = void> T *getPointer(std::uint64_t address) const {
-    return address ? reinterpret_cast<T *>(
-                         static_cast<std::uint64_t>(vmId) << 40 | address)
+    return address ? reinterpret_cast<T *>(windowBase(vmId) | address)
                    : nullptr;
   }
 };
