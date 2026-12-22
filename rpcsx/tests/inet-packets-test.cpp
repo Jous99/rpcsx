@@ -65,13 +65,30 @@ int main() {
   assert(inet::makeDhcpReply(Bytes(10), lease).empty());
 
   auto blocked = dns({"ENA", "net", "playstation", "net"});
-  auto size = inet::filterDnsReply(blocked);
+  std::string name;
+  auto size = inet::filterDnsReply(blocked, name);
+  assert(name == "ENA.net.playstation.net");
   assert(size == blocked.size() - 16);
   assert((blocked[3] & 0xf) == 3 && blocked[7] == 0);
 
   auto allowed = dns({"notplaystation", "net"});
-  assert(inet::filterDnsReply(allowed) == allowed.size() && allowed[7] == 1);
+  assert(inet::filterDnsReply(allowed, name) == allowed.size());
+  assert(allowed[7] == 1 && name.empty());
   Bytes truncated(blocked.begin(), blocked.begin() + 20);
-  assert(inet::filterDnsReply(truncated) == truncated.size());
+  assert(inet::filterDnsReply(truncated, name) == truncated.size());
+
+  auto local = dns({"feu01", "ps4", "update", "playstation", "net"});
+  assert(inet::filterDnsReply(local, name) == local.size());
+  assert((local[3] & 0xf) == 0 && local[7] == 1);
+  assert(std::equal(local.end() - 4, local.end(), inet::kLocalWebServer));
+  auto local6 = dns({"feu01", "ps4", "update", "playstation", "net"});
+  local6[local6.size() - 19] = 28; // AAAA
+  assert(inet::filterDnsReply(local6, name) == local6.size() - 16);
+  assert((local6[3] & 0xf) == 0 && local6[7] == 0);
+
+  auto web = inet::makeWebReply(true);
+  auto head = inet::makeWebReply(false);
+  assert(web.starts_with(head) && head.ends_with("\r\n\r\n"));
+  assert(head.contains("Length: " + std::to_string(web.size() - head.size())));
   std::puts("ok");
 }

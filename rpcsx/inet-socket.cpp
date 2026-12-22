@@ -1,9 +1,9 @@
 // IPv4 sockets of the guest on top of host sockets.
 //
 // The guest shares the address of the host, so what it binds and what it
-// reports to others is true on the local network. Two things never leave the
-// emulator: DHCP, answered here with the host's configuration, and names of
-// PSN servers, which do not resolve (see inet-packets.hpp).
+// reports to others is true on the local network. DHCP is answered here with
+// the host's configuration. Names of PSN servers do not resolve, except the
+// one of the connection test, which leads to serveWeb() (see inet-packets.hpp).
 
 #include "inet-socket.hpp"
 #include "inet-packets.hpp"
@@ -14,6 +14,7 @@
 #include "orbis/thread/Thread.hpp"
 #include "orbis/uio.hpp"
 #include "orbis/utils/Logs.hpp"
+#include "rpcsx/host/File.hpp"
 #include "rpcsx/host/Network.hpp"
 #include "rpcsx/host/Socket.hpp"
 #include <algorithm>
@@ -24,6 +25,8 @@
 #include <cstring>
 #include <memory>
 #include <span>
+#include <string>
+#include <thread>
 #include <vector>
 
 using rpcsx::host::InetAddress;
@@ -224,6 +227,55 @@ void answerDhcp(InetSocket *socket, std::span<const std::uint8_t> request) {
   }
 }
 
+// Answers web requests one at a time, for as long as the process runs.
+void serveWeb(int listener) {
+  while (true) {
+    InetAddress from;
+    if (!rpcsx::host::waitSocket(listener, false, 1000)) {
+      continue;
+    }
+    int client = rpcsx::host::acceptInetSocket(listener, from);
+    if (client < 0) {
+      continue;
+    }
+    std::string request;
+    char buffer[1024];
+    while (request.size() < 16 * 1024 &&
+           !request.contains("\r\n\r\n") &&
+           rpcsx::host::waitSocket(client, false, 5000)) {
+      auto count = rpcsx::host::receiveInetSocket(client, buffer,
+                                                  sizeof(buffer), false, from);
+      if (count <= 0) {
+        break;
+      }
+      request.append(buffer, count);
+    }
+    ORBIS_LOG_WARNING("web: answering the guest",
+                      request.substr(0, request.find('\r')));
+    auto reply = inet::makeWebReply(!request.starts_with("HEAD "));
+    rpcsx::host::sendInetSocket(client, reply.data(), reply.size(), nullptr);
+    rpcsx::host::shutdownSocket(client, 1);
+    rpcsx::host::waitSocket(client, false, 1000); // the guest closes first
+    rpcsx::host::closeFile(client);
+  }
+}
+
+// Loopback address of this process's web server; port 0 if it cannot start.
+InetAddress localWebServer() {
+  static const InetAddress address = [] {
+    InetAddress result{.ip = kLoopback, .port = 0};
+    int listener = rpcsx::host::createInetSocket(true);
+    if (listener < 0 || !rpcsx::host::bindInetSocket(listener, result) ||
+        !rpcsx::host::listenSocket(listener, 8) ||
+        !rpcsx::host::getInetSocketName(listener, false, result)) {
+      return InetAddress{};
+    }
+    std::thread(serveWeb, listener).detach();
+    return result;
+  }();
+  return address;
+}
+
 orbis::ErrorCode sendVectors(InetSocket *socket,
                              std::span<const orbis::IoVec> vectors, int flags,
                              const InetAddress *to, std::size_t &sent) {
@@ -310,10 +362,11 @@ orbis::ErrorCode receiveVectors(InetSocket *socket,
     std::size_t size = count;
     if (!socket->isStream()) {
       if (from.port == toNetwork(53)) {
-        auto filtered = inet::filterDnsReply({buffer.data(), size});
-        if (filtered != size) {
-          ORBIS_LOG_WARNING("dns: blocked a PSN name", socket->name);
-          size = filtered;
+        std::string name;
+        size = inet::filterDnsReply({buffer.data(), size}, name);
+        if (!name.empty()) {
+          ORBIS_LOG_WARNING("dns: blocked a PSN name", socket->name, name,
+                            inet::isLocalHost(name));
         }
       }
       if (socket->dhcpClient) {
@@ -457,6 +510,15 @@ orbis::ErrorCode inet_connect(orbis::File *file, orbis::SocketAddress *address,
   // DNS over TCP would go around the PSN filter of receiveVectors().
   if (socket->isStream() && target.port == toNetwork(53)) {
     return orbis::ErrorCode::CONNREFUSED;
+  }
+  if (std::memcmp(&target.ip, inet::kLocalWebServer, 4) == 0) {
+    if (!socket->isStream() || target.port != toNetwork(80)) {
+      return orbis::ErrorCode::CONNREFUSED;
+    }
+    target = localWebServer();
+    if (target.port == 0) {
+      return orbis::ErrorCode::CONNREFUSED;
+    }
   }
   if (rpcsx::host::connectInetSocket(socket->hostFd, target)) {
     return {};

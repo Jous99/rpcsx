@@ -278,7 +278,7 @@ orbis::SysResult orbis::sys_netgetiflist(Thread *thread, ptr<void> buf,
         constexpr std::uint32_t kTypeEthernet = 1;
         // up, broadcast, multicast; running and used for the internet
         std::uint32_t flags = 0x8803;
-        rpcsx::host::NetworkInfo network{.mac = {0x02, 0, 0, 0, 0, 0x01}};
+        rpcsx::host::NetworkInfo network;
         if (auto info = rpcsx::host::getNetworkInfo();
             info && rpcsx::host::isNetworkLinkUp()) {
           network = *info;

@@ -68,16 +68,6 @@ inline std::optional<NetworkInfo> queryNetworkInfo() {
     }
   }
 
-  std::ifstream mac("/sys/class/net/" + interfaceName + "/address");
-  if (std::getline(mac, line)) {
-    std::istringstream fields(line);
-    std::string part;
-    for (auto &byte : info.mac) {
-      if (std::getline(fields, part, ':')) {
-        byte = static_cast<std::uint8_t>(std::strtoul(part.c_str(), nullptr, 16));
-      }
-    }
-  }
   return info;
 }
 } // namespace rpcsx::host::detail

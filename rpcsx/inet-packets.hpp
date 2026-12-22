@@ -120,9 +120,34 @@ inline bool isBlockedHost(std::string_view name) {
   return false;
 }
 
-// Turns the DNS answer for a blocked name into "no such name", in place.
-// Returns the new size of the packet.
-inline std::size_t filterDnsReply(std::span<std::uint8_t> packet) {
+// Address (TEST-NET-1, never routed) of the web server inside the emulator.
+inline constexpr std::uint8_t kLocalWebServer[4] = {192, 0, 2, 1};
+
+// The console tests its internet connection by downloading the list of system
+// updates over HTTP; the emulator answers that itself, with an empty list.
+inline bool isLocalHost(std::string_view name) {
+  return name.ends_with(".ps4.update.playstation.net");
+}
+
+inline std::string makeWebReply(bool withBody) {
+  constexpr std::string_view kBody =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+      "<update_data_list></update_data_list>\n";
+  auto reply = "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\n"
+               "Content-Length: " +
+               std::to_string(kBody.size()) + "\r\nConnection: close\r\n\r\n";
+  if (withBody) {
+    reply += kBody;
+  }
+  return reply;
+}
+
+// Changes the DNS answer for a PSN name, in place: the address of the
+// emulator's web server or "no such name". `changed` gets the name, or is
+// left empty. Returns the new size of the packet.
+inline std::size_t filterDnsReply(std::span<std::uint8_t> packet,
+                                  std::string &changed) {
+  changed.clear();
   constexpr std::size_t kHeader = 12;
   if (packet.size() < kHeader || (packet[2] & 0x80) == 0 ||
       packet[4] != 0 || packet[5] != 1) {
@@ -147,8 +172,21 @@ inline std::size_t filterDnsReply(std::span<std::uint8_t> packet) {
     return packet.size();
   }
 
-  packet[3] = (packet[3] & 0xf0) | 3; // NXDOMAIN
+  changed = name;
   std::fill_n(packet.begin() + 6, 6, 0); // no records
-  return end;
+  std::uint8_t answer[] = {0xc0, kHeader, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4,
+                           kLocalWebServer[0], kLocalWebServer[1],
+                           kLocalWebServer[2], kLocalWebServer[3]};
+  if (!isLocalHost(name) || end + sizeof(answer) > packet.size()) {
+    packet[3] = (packet[3] & 0xf0) | 3; // NXDOMAIN
+    return end;
+  }
+  packet[3] &= 0xf0;
+  if (packet[end - 4] != 0 || packet[end - 3] != 1) {
+    return end; // only an IPv4 address
+  }
+  packet[7] = 1;
+  std::ranges::copy(answer, packet.begin() + end);
+  return end + sizeof(answer);
 }
 } // namespace inet

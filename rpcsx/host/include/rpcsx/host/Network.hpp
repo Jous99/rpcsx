@@ -17,7 +17,9 @@ struct NetworkInfo {
   std::uint32_t netmask = 0;
   std::uint32_t gateway = 0;
   std::array<std::uint32_t, 2> dns{};
-  std::array<std::uint8_t, 6> mac{};
+  // Made up (locally administered): the host's one identifies the user's PC.
+  // shortcut: the same on every console, derive it when a server needs it.
+  std::array<std::uint8_t, 6> mac{0x02, 0, 0, 0, 0, 0x01};
   std::uint32_t mtu = 1500;
 };
 

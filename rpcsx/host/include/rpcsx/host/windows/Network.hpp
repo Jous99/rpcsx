@@ -72,9 +72,6 @@ inline std::optional<NetworkInfo> queryNetworkInfo() {
       }
     }
 
-    std::memcpy(info.mac.data(), adapter->PhysicalAddress,
-                std::min<std::size_t>(adapter->PhysicalAddressLength,
-                                      info.mac.size()));
     info.mtu = std::min<ULONG>(adapter->Mtu, 1500);
 
     if (info.address == 0) {
