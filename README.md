@@ -28,6 +28,7 @@ Windows port (no WSL) is in progress.
   - [Windows launcher](#windows-launcher)
 - [Preparing the firmware](#preparing-the-firmware)
 - [Running](#running)
+- [Network](#network)
 - [Controls](#controls)
 - [Configuration](#configuration)
 - [Debugging tools](#debugging-tools)
@@ -78,6 +79,7 @@ Status of the Linux build:
 | System UI rendering (boot logo, dialogs, controller screen) | ✅ Renders |
 | Audio | ✅ Through ALSA (PulseAudio/PipeWire) |
 | Controller input reaching the system UI | ✅ Keyboard and gamepads (DualShock 4, Xbox, …) |
+| Wired network | ✅ Connects and passes the console's own connection test; tested on Windows only, no PSN. See [Network](#network) |
 | Video decode/encode daemons (SceVdecProxy / SceVencProxy) | ⚠️ In progress — their exit makes SysCore shut down |
 | Intermittent SIGBUS in ShellCore / ShellUI | ❌ Under investigation |
 | Games | ❌ Out of scope for now |
@@ -270,6 +272,41 @@ Other options:
 Each guest process writes its log to `log-<pid>.txt` in the working
 directory; the GPU process writes `log-gpu.txt`.
 
+## Network
+
+The console sees a network cable that is plugged in whenever the PC has an
+IPv4 connection, over Ethernet or Wi-Fi. There is nothing to configure on the
+PC.
+
+To try it, open **Settings > Network > Set Up Internet Connection**, choose
+**Use a LAN Cable** and **Easy**, and do not use a proxy server. Then:
+
+- **View Connection Status** shows the PC's IP address, netmask, gateway and
+  DNS server, and an invented MAC address.
+- **Test Internet Connection** shows "Obtain IP Address" and "Internet
+  Connection" as successful.
+
+How it works:
+
+- IPv4 TCP and UDP sockets of the console are sockets of the PC. The console
+  has no address of its own, so a port that a program of the PC uses is taken.
+- DHCP is answered inside the emulator, with the PC's configuration.
+- **Sony's servers are blocked on purpose:** `playstation.net`,
+  `playstation.com` and `sonyentertainmentnetwork.com` do not resolve, and DNS
+  over TCP is refused. Only names are blocked, not IP addresses.
+- The connection test normally downloads the list of system updates from Sony.
+  The emulator answers that request itself, with an empty list, so the test
+  says that the console's network works, not that the PC reaches the internet.
+
+What does not work:
+
+- PSN: signing in fails, and the NAT type can stay on "Checking...".
+- IPv6 and raw sockets are placeholders.
+- Not tested yet: connections to a server outside the emulator, and Linux.
+
+Blocked names and connections are written to the `log-<pid>.txt` files; search
+for `dns:`, `web:` and `inet_connect`.
+
 ## Controls
 
 Every connected gamepad (DualShock 4, Xbox, …) is detected automatically,
@@ -294,6 +331,7 @@ touchpad click.
 |---|---|
 | `RPCSX_LOG_LEVEL` | Kernel log level: `fatal`, `error`, `todo`, `success`, `warning`, `notice` (default) or `trace`. Lower levels run noticeably smoother; `trace` also prints symbolized backtraces. |
 | `VK_DRIVER_FILES` | Standard Vulkan loader variable to pick the GPU driver. |
+| `RPCSX_NET_LINK` | `up` or `down` plugs in or unplugs the console's network cable, whatever the state of the PC's connection. |
 | `RPCSX_MBUS_PAD` | Controller-connected event sent on `/dev/mbus` at boot, as `system:subsystem[:deviceId]` (default `0:0:1000`), or `off` to send none. |
 
 ## Debugging tools
@@ -321,7 +359,8 @@ rpcsx/host/
 │   ├── Context.hpp       # guest thread CPU context (registers)
 │   ├── File.hpp          # host files: open, read/write, stat, map
 │   ├── Memory.hpp        # anonymous memory at fixed addresses
-│   ├── Socket.hpp        # local (AF_UNIX) sockets
+│   ├── Network.hpp       # the PC's IPv4 connection
+│   ├── Socket.hpp        # local (AF_UNIX) and IPv4 sockets
 │   ├── Thread.hpp        # host thread ids, names, process creation
 │   ├── linux/            # Linux implementation headers
 │   └── windows/          # Windows implementation headers
@@ -389,6 +428,12 @@ Compared to upstream RPCSX:
 - The keyboard and every connected gamepad are merged into one pad state
   (previously only the first gamepad was read and the keyboard was ignored).
 - Gamepad PS and Share buttons mapped.
+
+**Network**
+- IPv4 sockets backed by host sockets, a wired interface with link events, a
+  default route, and `netabort` on sockets and kqueues.
+- DHCP and the console's connection test are answered inside the emulator;
+  names of Sony's servers do not resolve. See [Network](#network).
 
 **Kernel**
 - IPMI op 0x464 (`sceIpmiMgrGetClientProcTypeBySessionKid`) reports the
