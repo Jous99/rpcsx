@@ -837,9 +837,10 @@ struct CachedHostVisibleBuffer : CachedBuffer {
       std::memcpy(target, data, range.size());
     } else {
       // Write back only the dwords the GPU changed since the buffer last
-      // matched guest memory. A buffer can span command buffers and shader
-      // code that the guest rewrote in the meantime: copying all of it, or
-      // whole 64-byte chunks, back put stale bytes there.
+      // matched guest memory, and only where the guest has not rewritten
+      // them since: a buffer can span command buffers and shader code (or
+      // memory freed and reused for them), and copying all of it back, or
+      // whole 64-byte chunks, put stale bytes there.
       constexpr std::size_t kChunk = 64;
       auto dst = static_cast<std::byte *>(target);
       auto old = shadow.data() + offset;
@@ -851,7 +852,13 @@ struct CachedHostVisibleBuffer : CachedBuffer {
         for (auto at = pos; at < pos + size; at += 4) {
           auto n = std::min<std::size_t>(4, pos + size - at);
           if (std::memcmp(data + at, old + at, n) != 0) {
-            std::memcpy(dst + at, data + at, n);
+            // shortcut: the guest wins whenever both changed a dword, also
+            // when it wrote before a GPU write to a buffer acquired write-only
+            // (not re-read from guest memory); syncing those on every write
+            // acquisition took the menu to 4 fps.
+            if (std::memcmp(dst + at, old + at, n) == 0) {
+              std::memcpy(dst + at, data + at, n);
+            }
             std::memcpy(old + at, data + at, n);
           }
         }
@@ -1770,13 +1777,11 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
 
   if (cached->wantsReadback && !cached->isInUse() && !cached->inUseByGpu() &&
       vk::getHostReadbackMemory().canAllocate(cached->addressRange.size())) {
-    // Written by the GPU after it was made for reads: its Resizable BAR
-    // memory reads back at ~25 MB/s, and copying ShellUI's buffers back
-    // several times a frame took the function bar down to 2 fps. Move it.
-    auto address = RemoteMemory{mParent->mVmId}.getPointer(
-        cached->addressRange.beginAddress());
-    cached->flush(address, cached->addressRange);
-
+    // Written by the GPU while in Resizable BAR memory, which the CPU reads
+    // back at ~25 MB/s: copying ShellUI's buffers back several times a frame
+    // took the function bar down to 2 fps. Move it, with a GPU copy: reading
+    // it back on the CPU here took 8 s at boot (render targets too), and the
+    // compositor took that for a hung GPU and got ShellUI killed later.
     auto fresh = std::make_shared<CachedHostVisibleBuffer>();
     fresh->addressRange = cached->addressRange;
     fresh->tagId = cached->tagId;
@@ -1787,8 +1792,13 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
             VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
             VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
-    fresh->shadow.resize(fresh->addressRange.size());
-    fresh->update(fresh->addressRange, address);
+    rx::AddressRange ranges[] = {fresh->addressRange};
+    fresh->update(*this, ranges, cached);
+    getScheduler().submit();
+    getScheduler().wait();
+    fresh->shadow = std::move(cached->shadow);
+    fresh->hasDelayedFlush = cached->hasDelayedFlush;
+    cached->hasDelayedFlush = false;
 
     it.get() = fresh;
     mStorage->mAcquiredMemoryResources.push_back(fresh);
