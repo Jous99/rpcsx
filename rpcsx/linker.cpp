@@ -601,13 +601,8 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
       std::abort();
     }
 
-    if (exinfo->fdeCount != 0x03) {
-      std::abort();
-    }
-
-    if (exinfo->encodingTable != 0x3b) {
-      std::abort();
-    }
+    // The search table (fdeCount, encodingTable) is not used here. Modules
+    // without one, such as libScePrecompiledShaders (0xff: omitted), load too.
 
     std::byte *dataBuffer = nullptr;
 
@@ -615,8 +610,9 @@ rx::Ref<orbis::Module> rx::linker::loadModule(std::span<std::byte> image,
       auto offset = *reinterpret_cast<std::uint32_t *>(&exinfo->first);
       dataBuffer = imageBase - baseAddress + offset;
     } else if (exinfo->encoding == 0x1B) {
+      // pc-relative: from the address of eh_frame_ptr itself.
       auto offset = *reinterpret_cast<std::int32_t *>(&exinfo->first);
-      dataBuffer = &exinfo->first + sizeof(std::int32_t) + offset;
+      dataBuffer = &exinfo->first + offset;
     } else {
       std::abort();
     }
