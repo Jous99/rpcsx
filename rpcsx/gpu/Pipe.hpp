@@ -105,6 +105,9 @@ struct GraphicsPipe {
   Registers::UConfig uConfig;
 
   Ring delayedRings[8];
+  // Set by processRing when a packet could not run yet (a wait), as opposed
+  // to returning after an INDIRECT_BUFFER to run it first.
+  bool ringStalled = false;
 
   Ring deQueues[3];
   Ring ceQueue;

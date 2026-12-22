@@ -857,6 +857,14 @@ bool GraphicsPipe::processAllRings() {
     if (ring.rptr != ring.wptr) {
       allProcessed = false;
 
+      // A ring that only returned to run an INDIRECT_BUFFER is not stuck:
+      // setting its rest aside let later submissions overtake it, so a
+      // process's command buffers ran out of order and it reused memory
+      // (shaders, command buffers) the GPU had not read yet.
+      if (!ringStalled) {
+        break;
+      }
+
       for (auto &delayedRing : delayedRings) {
         if (delayedRing.rptr != delayedRing.wptr) {
           continue;
@@ -905,6 +913,7 @@ bool GraphicsPipe::processAllRings() {
 static thread_local bool g_dropCurrentRing = false;
 
 void GraphicsPipe::processRing(Ring &ring) {
+  ringStalled = false;
   int cp = 1;
   if (ring.indirectLevel < 0) {
     cp = 0;
@@ -952,6 +961,7 @@ void GraphicsPipe::processRing(Ring &ring) {
         auto handler = commandHandlers[cp][op];
         if (!(this->*handler)(ring)) {
           reportRingStall(ring, cp, op);
+          ringStalled = true;
           return;
         }
 
