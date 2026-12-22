@@ -1,7 +1,9 @@
-// c++ -std=c++23 -I.. inet-packets-test.cpp && ./a.out
+// c++ -std=c++23 -I.. -I../../kernel/orbis/include inet-packets-test.cpp
+// && ./a.out
 
 #undef NDEBUG
 #include "inet-packets.hpp"
+#include "orbis/netroute.hpp"
 #include <cassert>
 #include <cstdio>
 
@@ -30,6 +32,20 @@ static Bytes dns(std::initializer_list<std::string_view> labels) {
 }
 
 int main() {
+  {
+    // Walked by length, as libSceNet does: one message, then the end.
+    auto route = orbis::makeDefaultRouteMessage(0x0100a8c0, 2, 1500);
+    std::uint16_t length = 0;
+    std::uint32_t gateway = 0;
+    std::memcpy(&length, route.data(), 2);
+    std::memcpy(&gateway, route.data() + 0x98 + 16 + 4, 4);
+    assert(length == route.size() && length % 4 == 0);
+    assert(gateway == 0x0100a8c0);
+    for (auto at : {0x98, 0xa8, 0xb8}) {
+      assert(route[at] == std::byte{16} && route[at + 1] == std::byte{2});
+    }
+  }
+
   inet::DhcpLease lease{.address = 0x0a00a8c0,
                         .netmask = 0x00ffffff,
                         .gateway = 0x0100a8c0,

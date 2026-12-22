@@ -1,4 +1,7 @@
 #include "KernelContext.hpp"
+#include "orbis/netevent.hpp"
+#include "orbis/netroute.hpp"
+#include "rpcsx/host/Network.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
 #include "thread/Thread.hpp"
@@ -107,6 +110,31 @@ SysResult kern_sysctl(Thread *thread, ptr<sint> name, uint namelen,
       }
 
       return ErrorCode::OPNOTSUPP;
+    }
+
+    // Routing table: 4.17.0.<address family>.5.0. libSceNet walks the answer
+    // by message length while holding its global lock, so an answer left
+    // unwritten made it loop forever and stopped all networking.
+    if (name[0] == net && name[1] == 17 && name[2] == 0 && name[4] == 5 &&
+        name[5] == 0 && oldlenp != nullptr) {
+      auto info = rpcsx::host::getNetworkInfo();
+      // shortcut: only the IPv4 default route, add the others if needed.
+      if (name[3] == 0x1c || !info || info->gateway == 0 ||
+          !rpcsx::host::isNetworkLinkUp()) {
+        *oldlenp = 0;
+        return {};
+      }
+      auto message =
+          makeDefaultRouteMessage(info->gateway, kNetEth0Index, info->mtu);
+      if (old != nullptr) {
+        if (*oldlenp < message.size()) {
+          return ErrorCode::NOMEM;
+        }
+        ORBIS_RET_ON_ERROR(
+            uwriteRaw(ptr<std::byte>(old), message.data(), message.size()));
+      }
+      *oldlenp = message.size();
+      return {};
     }
   }
 

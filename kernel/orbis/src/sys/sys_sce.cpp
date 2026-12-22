@@ -213,6 +213,7 @@ orbis::SysResult orbis::sys_netabort(Thread *thread, sint fd, sint flags) {
     return ErrorCode::BADF;
   }
 
+  ORBIS_LOG_WARNING(__FUNCTION__, fd, flags);
   if (auto netabort = file->ops->netabort) {
     return netabort(file.get(), flags, thread);
   }
