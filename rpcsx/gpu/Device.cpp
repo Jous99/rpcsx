@@ -1013,8 +1013,88 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colorRange);
 
+  // Workaround for the system UI flicker: about one composited frame in eight,
+  // often several in a row,
+  // shows only the wallpaper, without the UI drawn over it (the compositor
+  // samples a ShellUI surface that is not finished). Sample a grid of the
+  // frame and skip frames (up to half a second) that have no bright pixel at
+  // all right after one that had several: the last good frame stays instead.
+  // shortcut: hides the symptom, not the race; remove once the compositor
+  // reads finished ShellUI surfaces. RPCSX_SHOW_ALL_FRAMES=1 turns it off.
+  static const bool showAllFrames = [] {
+    auto value = std::getenv("RPCSX_SHOW_ALL_FRAMES");
+    return value != nullptr && value[0] == '1';
+  }();
+  constexpr std::uint32_t kProbeColumns = 96;
+  constexpr std::uint32_t kProbeRows = 54;
+  static vk::Buffer probeBuffer;
+  if (!showAllFrames) {
+    if (probeBuffer.getHandle() == VK_NULL_HANDLE) {
+      probeBuffer = vk::Buffer::Allocate(vk::getHostVisibleMemory(),
+                                         kProbeColumns * kProbeRows * 4,
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(kProbeColumns * kProbeRows);
+    for (std::uint32_t row = 0; row < kProbeRows; ++row) {
+      for (std::uint32_t column = 0; column < kProbeColumns; ++column) {
+        regions.push_back({
+            .bufferOffset = (row * kProbeColumns + column) * 4ull,
+            .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                 .layerCount = 1},
+            .imageOffset = {std::int32_t((2 * column + 1) * slot.extent.width /
+                                         (2 * kProbeColumns)),
+                            std::int32_t((2 * row + 1) * slot.extent.height /
+                                         (2 * kProbeRows)),
+                            0},
+            .imageExtent = {1, 1, 1},
+        });
+      }
+    }
+    vkCmdCopyImageToBuffer(sched.getCommandBuffer(), slot.image.getHandle(),
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           probeBuffer.getHandle(), regions.size(),
+                           regions.data());
+  }
+
   sched.submit();
   auto drawnValue = sched.getLastSubmitValue();
+
+  if (!showAllFrames) {
+    static int lastBright = 0;
+    static int skippedInRow = 0;
+    sched.wait();
+    auto data = reinterpret_cast<const std::uint8_t *>(probeBuffer.getData());
+    int bright = 0;
+    for (std::uint32_t i = 0; i < kProbeColumns * kProbeRows; ++i) {
+      auto pixel = data + i * 4;
+      if (pixel[0] > 150 && pixel[1] > 150 && pixel[2] > 150) {
+        ++bright;
+      }
+    }
+
+    bool skip = bright == 0 && lastBright >= 6 && skippedInRow < 15;
+    if (!skip) {
+      lastBright = bright;
+      skippedInRow = 0;
+    } else {
+      ++skippedInRow;
+      scheduler.then([=, this, vmId = process.vmId,
+                      cacheTag = std::move(cacheTag)] {
+        flipBuffer[vmId] = bufferIndex;
+        flipArg[vmId] = arg;
+        flipCount[vmId] = flipCount[vmId] + 1;
+
+        auto mem = RemoteMemory{vmId};
+        auto bufferInUse =
+            mem.getPointer<std::uint64_t>(bufferInUseAddress[vmId]);
+        if (bufferInUse != nullptr) {
+          bufferInUse[bufferIndex] = 0;
+        }
+      });
+      return false;
+    }
+  }
 
   // Copy the slot to the swapchain image once it has been acquired.
   VK_VERIFY(vkResetCommandBuffer(slot.commandBuffer, 0));
