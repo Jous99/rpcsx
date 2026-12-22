@@ -3432,7 +3432,64 @@ void image_sample_lz(inout f32vec4 vdata, f32vec3 vaddr, int32_t textureIndexHin
 // image_sample_l_o
 // image_sample_b_o
 // image_sample_b_cl_o
-// image_sample_lz_o
+// vaddr[0] holds the texel offsets (6-bit signed x, y, z at bits 0, 8, 16);
+// the coordinates follow. GLSL wants constant offsets, so they are applied to
+// the coordinates. The system UI's function bar uses this one.
+void image_sample_lz_o(inout f32vec4 vdata, f32vec4 vaddr, int32_t textureIndexHint, uint32_t tbuffer[8], int32_t samplerIndexHint, u32vec4 ssampler, uint32_t dmask) {
+    uint32_t packedOffset = floatBitsToUint(vaddr.x);
+    f32vec3 offset = f32vec3(
+        float(bitfieldExtract(int32_t(packedOffset), 0, 6)),
+        float(bitfieldExtract(int32_t(packedOffset), 8, 6)),
+        float(bitfieldExtract(int32_t(packedOffset), 16, 6)));
+    uint16_t textureType = uint16_t(tbuffer_type(tbuffer));
+    f32vec4 result;
+    switch (uint(textureType)) {
+    case kTextureType1D:
+    case kTextureTypeArray1D: {
+        int texIndex = findTexture1DIndex(textureIndexHint, tbuffer);
+        float size = float(textureSize(textures1D[texIndex], 0));
+        result = textureLod(
+            sampler1D(textures1D[texIndex],
+                      samplers[findSamplerIndex(samplerIndexHint, ssampler)]),
+            vaddr.y + offset.x / size, 0);
+        break;
+    }
+
+    case kTextureType2D:
+    case kTextureTypeCube:
+    case kTextureTypeArray2D:
+    case kTextureTypeMsaa2D:
+    case kTextureTypeMsaaArray2D: {
+        int texIndex = findTexture2DIndex(textureIndexHint, tbuffer);
+        f32vec2 size = f32vec2(textureSize(textures2D[texIndex], 0));
+        result = textureLod(
+            sampler2D(textures2D[texIndex],
+                      samplers[findSamplerIndex(samplerIndexHint, ssampler)]),
+            vaddr.yz + offset.xy / size, 0);
+        break;
+    }
+
+    case kTextureType3D: {
+        int texIndex = findTexture3DIndex(textureIndexHint, tbuffer);
+        f32vec3 size = f32vec3(textureSize(textures3D[texIndex], 0));
+        result = textureLod(
+            sampler3D(textures3D[texIndex],
+                      samplers[findSamplerIndex(samplerIndexHint, ssampler)]),
+            vaddr.yzw + offset / size, 0);
+        break;
+    }
+
+    default:
+        return;
+    }
+
+    int vdataIndex = 0;
+    for (int i = 0; i < 4; ++i) {
+        if ((dmask & (1 << i)) != 0) {
+            vdata[vdataIndex++] = result[i];
+        }
+    }
+}
 // image_sample_c_o
 // image_sample_c_cl_o
 // image_sample_c_d_o

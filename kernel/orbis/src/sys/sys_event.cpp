@@ -103,7 +103,8 @@ static SysResult keventChange(KQueue *kq, KEvent &change, Thread *thread) {
 
         if (auto eventEmitter = fd->event) {
           eventEmitter->subscribe(&*nodeIt);
-          nodeIt->triggered = true;
+          nodeIt->triggered = change.filter != kEvFiltRead ||
+                              fd->readTriggeredOnSubscribe;
           kq->cv.notify_all(kq->mtx);
         } else if (note.file->hostFd < 0) {
           ORBIS_LOG_ERROR("Unimplemented event emitter", change.ident);
@@ -243,6 +244,13 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
     nsec *= 1000'000'000;
     nsec += _timeout.nsec;
 
+    // FreeBSD rounds kevent timeouts up to the scheduler tick. Honouring
+    // sub-millisecond timeouts exactly turned ShellCore's SceNetCtl 100 us
+    // polling into ~16k kevent calls per second.
+    if (nsec != 0 && nsec < 1'000'000) {
+      nsec = 1'000'000;
+    }
+
     if (nsec < INT64_MAX) {
       auto now = clock::now();
       auto nowValue = now.time_since_epoch().count();
@@ -298,10 +306,13 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
             if (note.enabled && note.triggered) {
               result.push_back(note.event);
 
-              if (note.event.filter == kEvFiltDisplay) {
-                note.triggered = false;
-              } else if (note.event.filter == kEvFiltGraphicsCore &&
-                         note.event.ident != 0x84) {
+              // Display and graphics core events are edge triggered (the
+              // 0x84 clock event is re-armed every vblank by the GPU), and so
+              // is any note registered with EV_CLEAR, as in FreeBSD. Leaving
+              // them triggered made every kevent() return at once and spin.
+              if (note.event.filter == kEvFiltDisplay ||
+                  note.event.filter == kEvFiltGraphicsCore ||
+                  (note.event.flags & kEvClear)) {
                 note.triggered = false;
               }
 
@@ -347,23 +358,34 @@ orbis::SysResult orbis::sys_kevent(Thread *thread, sint fd,
         break;
       }
 
-      auto waitTimeout = std::chrono::duration_cast<std::chrono::microseconds>(
-          timeoutPoint - now);
-      if (canSleep) {
-        if (waitTimeout.count() > 1000) {
-          orbis::scoped_unblock unblock;
-          kq->cv.wait(kq->mtx, waitTimeout.count());
-        } else {
-          kq->cv.wait(kq->mtx, waitTimeout.count());
-        }
+      // At most 10 ms: see the wait without a timeout below.
+      auto waitTimeout = std::min(
+          std::chrono::duration_cast<std::chrono::microseconds>(timeoutPoint -
+                                                                now),
+          std::chrono::microseconds(10'000));
+      // Host descriptors (sockets, pipes) are polled: wait at most 1 ms for
+      // them instead of spinning, which kept a core busy per waiting thread.
+      if (!canSleep) {
+        waitTimeout = std::min(waitTimeout, std::chrono::microseconds(1000));
+      }
+      if (waitTimeout.count() > 1000) {
+        orbis::scoped_unblock unblock;
+        kq->cv.wait(kq->mtx, waitTimeout.count());
+      } else {
+        kq->cv.wait(kq->mtx, waitTimeout.count());
       }
     } else {
       if (canSleep) {
         std::lock_guard lock(kq->mtx);
         orbis::scoped_unblock unblock;
-        kq->cv.wait(kq->mtx);
+        // Events are emitted without kq->mtx (EventEmitter::emit), so one
+        // that fires between the check above and this wait wakes nobody:
+        // look again every 10 ms. Without it GnmCompositor misses GPU EOP
+        // events and the screen stays black after the boot logo.
+        kq->cv.wait(kq->mtx, 10'000);
       } else {
-        std::this_thread::sleep_for(std::chrono::microseconds(30));
+        std::lock_guard lock(kq->mtx);
+        kq->cv.wait(kq->mtx, 1000);
       }
     }
   }

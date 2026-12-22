@@ -376,6 +376,10 @@ bool ComputePipe::dispatchIndirect(Ring &ring) {
 }
 
 bool ComputePipe::releaseMem(Ring &ring) {
+  // The guest learns the work is done from this packet; make pending image
+  // write-backs visible in its memory first.
+  device->caches[ring.vmId].waitDeferredFlushes();
+
   auto eventCntl = ring.rptr[1];
   auto dataCntl = ring.rptr[2];
   auto addressLo = ring.rptr[3] & ~3;
@@ -858,8 +862,12 @@ bool GraphicsPipe::processAllRings() {
           continue;
         }
 
+        // Read wptr once: guest processes append to the ring meanwhile, and
+        // commands added between two reads would be in neither ring.
+        auto wptr = ring.wptr;
         delayedRing = ring;
-        ring.rptr = ring.wptr;
+        delayedRing.wptr = wptr;
+        ring.rptr = wptr;
         break;
       }
 
@@ -873,12 +881,28 @@ bool GraphicsPipe::processAllRings() {
         continue;
       }
 
+      // An INDIRECT_BUFFER here replaces a deQueue (setDeQueue); the next
+      // delayed ring must not replace it again before it runs, or that
+      // buffer is lost (with the EOP GnmCompositor waits for).
+      bool deQueuesIdle = true;
+      for (auto &deQueue : deQueues) {
+        if (deQueue.rptr != deQueue.wptr) {
+          deQueuesIdle = false;
+        }
+      }
+      if (!deQueuesIdle) {
+        break;
+      }
+
       processRing(ring);
     }
   }
 
   return allProcessed;
 }
+
+// Set by unknownPacket: drop the rest of the ring being processed.
+static thread_local bool g_dropCurrentRing = false;
 
 void GraphicsPipe::processRing(Ring &ring) {
   int cp = 1;
@@ -931,6 +955,12 @@ void GraphicsPipe::processRing(Ring &ring) {
           return;
         }
 
+        if (g_dropCurrentRing) {
+          g_dropCurrentRing = false;
+          ring.rptr = ring.wptr;
+          return;
+        }
+
         if (!g_ringStalls.empty()) {
           g_ringStalls.erase(ringStallKey(ring));
         }
@@ -951,7 +981,8 @@ void GraphicsPipe::processRing(Ring &ring) {
       continue;
     }
 
-    {
+    static std::atomic<int> reports = 0;
+    if (header != 0 && reports.fetch_add(1) < 5) {
       // Dump the surrounding ring contents so a misparsed stream can be told
       // apart from a genuine packet type that is not emulated yet.
       using Ptr = volatile std::uint32_t *;
@@ -972,12 +1003,20 @@ void GraphicsPipe::processRing(Ring &ring) {
                      it - ring.rptr, dw, name ? "  type3 " : "",
                      name ? name : "");
       }
+
+      std::println(stderr,
+                   "unexpected pm4 packet type {}, ring {}, header {:#x}, rptr "
+                   "{}, wptr {}, base {}: skipping to the next packet",
+                   type, ring.indirectLevel, header, (void *)ring.rptr,
+                   (void *)ring.wptr, ring.base);
     }
 
-    rx::die("unexpected pm4 packet type {}, ring {}, header {}, rptr {}, wptr "
-            "{}, base {}",
-            type, ring.indirectLevel, header, (void *)ring.rptr,
-            (void *)ring.wptr, ring.base);
+    // The system UI's command buffers sometimes hold stale dwords between
+    // packets (a reused buffer the guest is refilling). Dropping the rest of
+    // the ring lost its fences and froze the menu, and aborting killed the
+    // emulator: step over them one dword at a time until a packet starts.
+    ++ring.rptr;
+    continue;
   }
 }
 
@@ -1053,6 +1092,10 @@ bool GraphicsPipe::clearState(Ring &ring) {
 bool GraphicsPipe::contextControl(Ring &ring) { return true; }
 bool GraphicsPipe::acquireMem(Ring &ring) { return true; }
 bool GraphicsPipe::releaseMem(Ring &ring) {
+  // The guest learns the work is done from this packet; make pending image
+  // write-backs visible in its memory first.
+  device->caches[ring.vmId].waitDeferredFlushes();
+
   auto eventCntl = ring.rptr[1];
   auto dataCntl = ring.rptr[2];
   auto addressLo = ring.rptr[3] & ~3;
@@ -1333,7 +1376,32 @@ bool GraphicsPipe::waitRegMem(Ring &ring) {
     pollData = *RemoteMemory{ring.vmId}.getPointer<std::uint32_t>(pollAddress);
   }
 
-  return compare(function, pollData, mask, reference);
+  bool done = compare(function, pollData, mask, reference);
+
+  // Report a wait that does not end, once per packet: a CPU write the GPU
+  // never sees stalls the whole ring.
+  thread_local const volatile std::uint32_t *stalledPacket = nullptr;
+  thread_local std::chrono::steady_clock::time_point stallStart;
+  thread_local bool stallReported = false;
+  if (done) {
+    stalledPacket = nullptr;
+  } else if (stalledPacket != ring.rptr) {
+    stalledPacket = ring.rptr;
+    stallStart = std::chrono::steady_clock::now();
+    stallReported = false;
+  } else if (!stallReported && std::chrono::steady_clock::now() - stallStart >
+                                   std::chrono::seconds(5)) {
+    stallReported = true;
+    std::println(stderr,
+                 "gpu: WAIT_REG_MEM stalled 5s: vmId {} memSpace {} address "
+                 "{:#x} function {} reference {:#x} mask {:#x} value {:#x}",
+                 ring.vmId, memSpace,
+                 (pollAddressLo & ~3) |
+                     (static_cast<std::uint64_t>(pollAddressHi) << 32),
+                 function, reference, mask, pollData);
+  }
+
+  return done;
 }
 
 bool GraphicsPipe::indirectBufferConst(Ring &ring) {
@@ -1452,6 +1520,10 @@ bool GraphicsPipe::eventWrite(Ring &ring) {
 }
 
 bool GraphicsPipe::eventWriteEop(Ring &ring) {
+  // The guest learns the work is done from this packet; make pending image
+  // write-backs visible in its memory first.
+  device->caches[ring.vmId].waitDeferredFlushes();
+
   auto eventCntl = ring.rptr[1];
   auto addressLo = ring.rptr[2];
   auto dataCntl = ring.rptr[3];
@@ -2052,9 +2124,17 @@ bool GraphicsPipe::dumpConstRam(Ring &ring) {
 
 bool GraphicsPipe::unknownPacket(Ring &ring) {
   auto op = rx::getBits(ring.rptr[0], 15, 8);
+  auto name = gnm::pm4OpcodeToString(op);
 
-  rx::die("unimplemented gfx pm4 packet: {}, queue {}",
-          gnm::pm4OpcodeToString(op), ring.indirectLevel);
+  // Usually a corrupt or misaligned command stream rather than a real
+  // packet; aborting killed the whole emulator. Skip the rest of the ring.
+  std::println(stderr,
+               "unimplemented gfx pm4 packet {:#x} ({}), queue {}, header "
+               "{:#x}: skipping the rest of this ring",
+               op, name ? name : "?", ring.indirectLevel,
+               std::uint32_t(ring.rptr[0]));
+  g_dropCurrentRing = true;
+  return true;
 }
 
 bool GraphicsPipe::switchBuffer(Ring &ring) {

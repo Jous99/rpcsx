@@ -997,4 +997,9 @@ layout(push_constant) uniform Config {
     uint32_t bitsPerElement;
     uint32_t tiledSurfaceSize;
     uint32_t linearSurfaceSize;
+    uvec2 gridSize;
 } config;
+
+// 8x8 elements per workgroup: one invocation per workgroup left 31 of every
+// 32 GPU lanes idle and made writing a 1080p surface back take ~12 ms.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;

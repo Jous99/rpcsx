@@ -16,6 +16,9 @@
 
 void main() {
     uvec3 pos = gl_GlobalInvocationID;
+    if (pos.x >= config.gridSize.x || pos.y >= config.gridSize.y) {
+        return;
+    }
     uint64_t tiledSliceOffset = 0;
     uint64_t linearSliceOffset = 0;
     if (config.tiledSurfaceSize != 0) {

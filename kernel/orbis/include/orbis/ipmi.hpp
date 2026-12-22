@@ -238,6 +238,9 @@ SysResult sysIpmiClientConnect(Thread *thread, ptr<uint> result, uint kid,
 SysResult sysIpmiSessionGetClientAppId(Thread *thread, ptr<uint> result,
                                        uint kid, ptr<void> params,
                                        uint64_t paramsSz);
+SysResult sysIpmiSessionGetClientProcType(Thread *thread, ptr<uint> result,
+                                          uint kid, ptr<void> params,
+                                          uint64_t paramsSz);
 SysResult sysIpmiSessionGetUserData(Thread *thread, ptr<uint> result, uint kid,
                                     ptr<void> params, uint64_t paramsSz);
 SysResult sysIpmiServerGetName(Thread *thread, ptr<uint> result, uint kid,

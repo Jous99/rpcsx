@@ -2,7 +2,23 @@
 
 #include "vk.hpp"
 #include <chrono>
+#include <source_location>
+
+namespace vk {
+// RPCSX_DEBUG_GPU_WAITS=1: every 5 s, print where the CPU blocked waiting on
+// the GPU (Scheduler::wait call sites), how often and for how long.
+bool gpuWaitProfileEnabled();
+// RPCSX_GPU_SUBMIT_WAIT=1: Scheduler::submit() waits for the previous
+// submission to complete before queueing the next one (old behaviour).
+bool gpuSubmitWaitEnabled();
+void gpuWaitProfileRecord(const std::source_location &location,
+                          std::chrono::steady_clock::duration took);
+} // namespace vk
+#include <chrono>
+#include <source_location>
 #include <condition_variable>
+#include <deque>
+#include <map>
 #include <functional>
 #include <mutex>
 #include <stop_token>
@@ -24,6 +40,11 @@ class Scheduler {
   unsigned mQueueFamily;
   vk::CommandPool mCommandPool;
   vk::CommandBuffer mCommandBuffer;
+  // Command buffers of submissions not yet known to be complete, with the
+  // timeline value each one signals. vk::CommandBuffer never frees its handle,
+  // so every submit used to leak one (~30 MB/s of host memory at the system
+  // UI's submission rate); they are freed once the GPU has finished them.
+  std::deque<std::pair<std::uint64_t, VkCommandBuffer>> mInFlightCommandBuffers;
   bool mIsEmpty = false;
 
   std::uint64_t mNextSignal = 1;
@@ -91,9 +112,27 @@ public:
         .pSignalSemaphoreInfos = &signalSemSubmitInfo,
     };
 
+    VkCommandBuffer submittedCommandBuffer = mCommandBuffer.getHandle();
     mCommandBuffer = mCommandPool.createOneTimeSubmitBuffer();
 
-    wait();
+    if (vk::gpuSubmitWaitEnabled()) {
+      // Legacy: block until the previous submission is complete.
+      wait();
+    }
+
+    // Free the command buffers of submissions the GPU has finished. GPU-side
+    // ordering does not need the CPU to wait: each submission waits on the
+    // previous timeline value.
+    {
+      auto completed = mSemaphore.getCounterValue();
+      while (!mInFlightCommandBuffers.empty() &&
+             mInFlightCommandBuffers.front().first <= completed) {
+        vkFreeCommandBuffers(vk::context->device, mCommandPool.getHandle(), 1,
+                             &mInFlightCommandBuffers.front().second);
+        mInFlightCommandBuffers.pop_front();
+      }
+    }
+    mInFlightCommandBuffers.emplace_back(mNextSignal, submittedCommandBuffer);
 
     {
       std::lock_guard queueLock(getQueueSubmitMutex());
@@ -168,7 +207,25 @@ public:
   // }
 
   std::uint64_t createExternalSubmit() { return mNextSignal++; }
-  void wait() const { mSemaphore.wait(mNextSignal - 1, UINT64_MAX); }
+  // Timeline value signaled by the most recent submit().
+  std::uint64_t getLastSubmitValue() const { return mNextSignal - 1; }
+  // Timeline value the commands being recorded now will signal.
+  std::uint64_t getNextSubmitValue() const { return mNextSignal; }
+  // Whether the GPU has finished the submission that signals `value`
+  // (non-blocking).
+  bool isComplete(std::uint64_t value) const {
+    return mSemaphore.getCounterValue() >= value;
+  }
+  void wait(std::source_location location =
+                std::source_location::current()) const {
+    if (!vk::gpuWaitProfileEnabled()) {
+      mSemaphore.wait(mNextSignal - 1, UINT64_MAX);
+      return;
+    }
+    auto start = std::chrono::steady_clock::now();
+    mSemaphore.wait(mNextSignal - 1, UINT64_MAX);
+    vk::gpuWaitProfileRecord(location, std::chrono::steady_clock::now() - start);
+  }
 
   VkSemaphore getSemaphoreHandle() const { return mSemaphore.getHandle(); }
 

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cassert>
+#include <compare>
+#include <cstdint>
 #include <functional>
 #include <type_traits>
 
@@ -35,7 +37,16 @@ template <typename ImplT> struct PointerWrapper {
 
   constexpr ImplT *get() const { return impl; }
 
-  constexpr auto operator<=>(const PointerWrapper &) const = default;
+  constexpr auto operator<=>(const PointerWrapper &other) const {
+    if constexpr (requires { impl->serial; }) {
+      auto lhs = impl ? impl->serial : 0;
+      auto rhs = other.impl ? other.impl->serial : 0;
+      if (lhs != rhs) {
+        return lhs <=> rhs;
+      }
+    }
+    return impl <=> other.impl;
+  }
   constexpr bool operator==(const PointerWrapper &) const = default;
 
   template <typename T>
@@ -82,7 +93,11 @@ template <typename T>
       shader::ir::PointerWrapper<typename T::underlying_type>, T>
 struct hash<T> {
   constexpr std::size_t operator()(const T &pointer) const noexcept {
-    return hash<typename T::underlying_type *>{}(pointer.impl);
+    if constexpr (requires { pointer.impl->serial; }) {
+      return pointer.impl ? hash<std::uint64_t>{}(pointer.impl->serial) : 0;
+    } else {
+      return hash<typename T::underlying_type *>{}(pointer.impl);
+    }
   }
 };
 } // namespace std

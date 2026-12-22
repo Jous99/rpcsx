@@ -1,7 +1,10 @@
 #include "amdgpu/tiler_vulkan.hpp"
 #include "Scheduler.hpp"
 #include "amdgpu/tiler.hpp"
+#include <chrono>
+#include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <memory>
 #include <vk.hpp>
 
@@ -29,6 +32,8 @@ struct Config {
   uint32_t bitsPerElement;
   uint32_t tiledSurfaceSize;
   uint32_t linearSurfaceSize;
+  uint32_t gridWidth;
+  uint32_t gridHeight;
 };
 
 struct TilerShader {
@@ -99,12 +104,43 @@ struct amdgpu::GpuTiler::Impl {
 amdgpu::GpuTiler::GpuTiler() { mImpl = std::make_unique<Impl>(); }
 amdgpu::GpuTiler::~GpuTiler() = default;
 
+namespace {
+// With RPCSX_DEBUG_GPU_WAITS=1, report tiling traffic every 5 s.
+void tilerProfile(const char *kind, std::uint64_t bytes, int mipLevel) {
+  if (!vk::gpuWaitProfileEnabled()) {
+    return;
+  }
+  static std::mutex mutex;
+  static std::uint64_t detileCalls, detileBytes, tileCalls, tileBytes;
+  static auto windowStart = std::chrono::steady_clock::now();
+  std::lock_guard lock(mutex);
+  if (kind[0] == 'd') {
+    ++detileCalls;
+    detileBytes += bytes;
+  } else {
+    ++tileCalls;
+    tileBytes += bytes;
+  }
+  auto now = std::chrono::steady_clock::now();
+  if (now - windowStart < std::chrono::seconds(5)) {
+    return;
+  }
+  std::fprintf(stderr,
+               "[tiler] last 5 s: detile x%llu %.1f MB, tile x%llu %.1f MB\n",
+               (unsigned long long)detileCalls, detileBytes / 1048576.0,
+               (unsigned long long)tileCalls, tileBytes / 1048576.0);
+  detileCalls = detileBytes = tileCalls = tileBytes = 0;
+  windowStart = now;
+}
+} // namespace
+
 void amdgpu::GpuTiler::detile(
     Scheduler &scheduler, const amdgpu::SurfaceInfo &info,
     amdgpu::TileMode tileMode, std::uint64_t srcTiledAddress,
     std::uint64_t srcSize, std::uint64_t dstLinearAddress,
     std::uint64_t dstSize, int mipLevel, int baseArray, int arrayCount) {
   auto commandBuffer = scheduler.getCommandBuffer();
+  tilerProfile("detile", info.getSubresourceInfo(mipLevel).linearSize, mipLevel);
 
   Config config{};
   auto &subresource = info.getSubresourceInfo(mipLevel);
@@ -164,10 +200,12 @@ void amdgpu::GpuTiler::detile(
     break;
   }
 
+  config.gridWidth = subresource.linearWidth;
+  config.gridHeight = subresource.linearHeight;
   vkCmdPushConstants(commandBuffer, mImpl->pipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(config), &config);
-  vkCmdDispatch(commandBuffer, subresource.linearWidth,
-                subresource.linearHeight, groupCountZ);
+  vkCmdDispatch(commandBuffer, (subresource.linearWidth + 7) / 8,
+                (subresource.linearHeight + 7) / 8, groupCountZ);
 }
 
 void amdgpu::GpuTiler::tile(
@@ -176,6 +214,7 @@ void amdgpu::GpuTiler::tile(
     std::uint64_t srcSize, std::uint64_t dstTiledAddress, std::uint64_t dstSize,
     int mipLevel, int baseArray, int arrayCount) {
   auto commandBuffer = scheduler.getCommandBuffer();
+  tilerProfile("tile", info.getSubresourceInfo(mipLevel).linearSize, mipLevel);
 
   Config config{};
 
@@ -235,9 +274,11 @@ void amdgpu::GpuTiler::tile(
     break;
   }
 
+  config.gridWidth = subresource.linearWidth;
+  config.gridHeight = subresource.linearHeight;
   vkCmdPushConstants(commandBuffer, mImpl->pipelineLayout,
                      VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(config), &config);
 
-  vkCmdDispatch(commandBuffer, subresource.linearWidth,
-                subresource.linearHeight, groupCountZ);
+  vkCmdDispatch(commandBuffer, (subresource.linearWidth + 7) / 8,
+                (subresource.linearHeight + 7) / 8, groupCountZ);
 }

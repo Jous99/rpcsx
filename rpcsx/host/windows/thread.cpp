@@ -24,6 +24,7 @@
 //   interruptEntry(), which does what the SIGUSR1 handler does on Linux.
 //   Otherwise the interrupt waits until the thread reaches such a point.
 
+#include <algorithm>
 #include "thread.hpp"
 #include "backtrace.hpp"
 #include "orbis-config.hpp"
@@ -141,6 +142,9 @@ struct HostState {
   // host code are retried until it gets there.
   std::atomic<bool> returningToGuest = false;
 
+  // The address the thread waits on in rx::shared_atomic32, if any.
+  std::atomic<const void *> waitAddress = nullptr;
+
   // Serializes interrupters.
   std::mutex interruptMutex;
 };
@@ -159,6 +163,7 @@ HostState *currentHostState() {
       gHostStates[state->threadId] = state;
     }
     tHostState = state;
+    rx::g_waitAddressSlot = &state->waitAddress;
   }
   return tHostState;
 }
@@ -193,6 +198,16 @@ void redirect(CONTEXT &cpu, void (*entry)(HostState *), HostState *state,
 void handleInterrupt(orbis::Thread *thread, int guestSignal,
                      rpcsx::host::NativeContext *guestContext) {
   bool inGuestCode = guestContext != nullptr;
+
+  // thread->unblock() saves thread->context for sys_thr_get_ucontext, and
+  // signal handlers start from it: it must be the interrupted guest context.
+  // Outside a syscall it is stale, and Mono's GC, given the same wrong
+  // context on every try, kept suspending and resuming a thread forever:
+  // ShellUI froze after the language was picked.
+  auto prevContext = thread->context;
+  if (inGuestCode) {
+    thread->context = guestContext;
+  }
 
   if (guestSignal == -1) {
     if (inGuestCode) {
@@ -258,6 +273,8 @@ void handleInterrupt(orbis::Thread *thread, int guestSignal,
       thread->interruptedMtx.notify_one();
     }
   }
+
+  thread->context = prevContext;
 }
 
 // Handles the interrupts that waited. With `returning`, the thread is
@@ -390,22 +407,10 @@ void drainPending(HostState *state, orbis::Thread *thread,
   rpcsx::host::NativeContext context;
   context.cpu = state->savedContext.cpu;
   int value = state->savedSignal;
-  bool inGuestCode = context.cpu.Rip < orbis::kMaxAddress;
-  bool wasUnblocked = state->unblocked.exchange(false);
 
   auto thread = orbis::g_currentThread;
-  handleInterrupt(thread, value, inGuestCode ? &context : nullptr);
-
-  if (inGuestCode) {
-    returnToGuest(state, thread, context);
-  }
-
-  // Back to the unblocked host code that was interrupted.
-  state->unblocked.store(wasUnblocked);
-  if (wasUnblocked) {
-    drainPending(state, thread, nullptr, false);
-  }
-  restoreContext(context.cpu);
+  handleInterrupt(thread, value, &context);
+  returnToGuest(state, thread, context);
 }
 
 bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
@@ -434,14 +439,16 @@ bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
     }
 
     bool inGuestCode = cpu.Rip < orbis::kMaxAddress;
-    bool onHostStack = cpu.Rsp >= orbis::kMaxAddress;
 
-    if (inGuestCode || (onHostStack && state->unblocked.load())) {
+    // Host code is never redirected: it may be inside ntdll holding a lock
+    // (WaitOnAddress buckets, the heap), and a thread blocked in the kernel
+    // would only run the new context once its wait ends. Its interrupts are
+    // queued below instead.
+    if (inGuestCode) {
       state->returningToGuest.store(false);
       state->savedContext.cpu = cpu;
       state->savedSignal = value;
-      redirect(cpu, interruptEntry, state,
-               inGuestCode ? state->hostStackTop : cpu.Rsp - 512);
+      redirect(cpu, interruptEntry, state, state->hostStackTop);
       cpu.ContextFlags = kGuestContextFlags;
       bool ok = SetThreadContext(handle, &cpu);
       ResumeThread(handle);
@@ -461,13 +468,28 @@ bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
 
     bool queued = false;
     {
-      std::lock_guard lock(state->mutex);
+      // The suspended thread may hold this lock (drainPending): never block
+      // on it while the thread cannot run.
+      std::unique_lock lock(state->mutex, std::try_to_lock);
+      if (!lock.owns_lock()) {
+        ResumeThread(handle);
+        SwitchToThread();
+        continue;
+      }
       if (state->pendingCount < std::size(state->pending)) {
         state->pending[state->pendingCount++] = value;
         queued = true;
       }
     }
     ResumeThread(handle);
+    if (queued) {
+      // Wake its wait: the wait loop blocks and unblocks again, which runs
+      // the queued interrupts (unblockInterrupts -> drainPending). Waiters
+      // take spurious wakes; an alert instead corrupted WaitOnAddress.
+      if (auto address = state->waitAddress.load()) {
+        WakeByAddressAll(const_cast<void *>(address));
+      }
+    }
     if (!queued) {
       errno = EAGAIN;
     }
@@ -478,6 +500,20 @@ bool interruptThreadHook(rpcsx::host::ThreadHandle handle, int value) {
 LONG CALLBACK handleGuestException(EXCEPTION_POINTERS *exception) {
   auto record = exception->ExceptionRecord;
   auto &cpu = *exception->ContextRecord;
+
+  // An interrupter can suspend the thread while the kernel is already
+  // dispatching its syscall's ud2, and move it to interruptEntry: the
+  // exception then arrives with the new context. Let it run the interrupt;
+  // it returns to the ud2, which raises the syscall again. Before, ShellUI
+  // died here during the initial setup (Mono suspends threads all the time).
+  // The exception address is then either the ud2 or interruptEntry itself.
+  if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION &&
+      cpu.Rip == reinterpret_cast<std::uintptr_t>(&interruptEntry) &&
+      tHostState != nullptr &&
+      tHostState->savedContext.cpu.Rip < orbis::kMaxAddress &&
+      isPatchedSyscall(tHostState->savedContext.cpu.Rip)) {
+    return EXCEPTION_CONTINUE_EXECUTION;
+  }
 
   if (record->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION ||
       cpu.Rip >= orbis::kMaxAddress || orbis::g_currentThread == nullptr ||
@@ -687,7 +723,8 @@ bool rx::thread::catchGuestSyscalls() {
 }
 
 void rx::thread::blockInterrupts() {
-  currentHostState()->unblocked.store(false);
+  auto state = currentHostState();
+  state->unblocked.store(false);
 }
 
 void rx::thread::unblockInterrupts() {
@@ -778,6 +815,27 @@ bool rx::thread::redirectGuestCrash(void *contextRecord,
   return true;
 }
 
+// Workaround. When the user logs in, ShellUI's SoundScriptManager
+// (Sce.PlayStation.PUI.dll) stops and waits up to 10 s for its sounds to
+// end, then throws TimeoutException and ShellUI dies. Under emulation the
+// looping music that starts at login never reports that it stopped (its
+// libScePsm stream starves). Wait 2 s at most, then let the thread end
+// instead of throwing. Remove once the stream itself is fixed.
+static void patchSoundScriptDrain(std::uint8_t *begin, std::uint8_t *end) {
+  // inc ebx; cmp ebx, 100; ja <throw>; mov rdi, r14; call
+  static constexpr std::uint8_t kDrainLoop[] = {0xff, 0xc3, 0x83, 0xfb, 0x64,
+                                                0x77, 0x3b, 0x4c, 0x89, 0xf7,
+                                                0xe8};
+  auto it = std::search(begin, end, std::begin(kDrainLoop),
+                        std::end(kDrainLoop));
+  if (it == end) {
+    return;
+  }
+  it[4] = 20;   // cmp ebx, 20: 20 sleeps of 100 ms
+  it[6] = 0x30; // ja <return> instead of ja <throw>
+  std::fprintf(stderr, "linker: SoundScriptManager drain timeout patched\n");
+}
+
 void rx::thread::patchGuestCode(void *code, std::size_t size, void *patchSpace,
                                 std::size_t patchSpaceSize) {
   auto begin = static_cast<std::uint8_t *>(code);
@@ -786,6 +844,7 @@ void rx::thread::patchGuestCode(void *code, std::size_t size, void *patchSpace,
 
   auto syscalls = patchSyscalls(begin, end);
   auto tls = patchTlsReads(begin, end, stubs, stubs + patchSpaceSize);
+  patchSoundScriptDrain(begin, end);
 
   std::fprintf(stderr,
                "linker: %p-%p: %zu syscalls, %zu TLS reads rewritten, %zu "

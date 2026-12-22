@@ -16,7 +16,8 @@ enum class LogLevel : unsigned char {
 };
 
 // Currently enabled log level
-inline std::atomic<LogLevel> logs_level = LogLevel::Notice;
+// RPCSX_LOG_LEVEL=notice (or trace) brings back the per-syscall logs.
+inline std::atomic<LogLevel> logs_level = LogLevel::Warning;
 
 template <typename T, typename = void> struct log_class_string {
   static const T &get_object(const void *arg) {

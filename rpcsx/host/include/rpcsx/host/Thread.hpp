@@ -15,6 +15,7 @@ inline bool interruptThread(ThreadHandle thread, int value);
 
 // Same as interruptThread() for the main thread of another host process.
 inline bool interruptProcess(std::int64_t hostPid, int value);
+inline bool terminateProcess(std::int64_t hostPid);
 
 // Identifiers of the calling thread and process, as the host tools show them.
 inline std::int64_t currentThreadId();

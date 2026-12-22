@@ -144,6 +144,7 @@ int shared_atomic32::notify_n(int count) const {
 #define NOMINMAX
 #endif
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <windows.h>
 
@@ -169,6 +170,22 @@ static bool isCrossProcess(const void *address) {
          value < gCrossProcessEnd.load(std::memory_order::relaxed);
 }
 
+static BOOL waitOnAddress(void *address, std::uint32_t *oldValue,
+                          DWORD timeoutMs) {
+  auto slot = rx::g_waitAddressSlot;
+  if (slot != nullptr) {
+    slot->store(address);
+  }
+  BOOL result = WaitOnAddress(address, oldValue, sizeof(std::uint32_t),
+                              timeoutMs);
+  DWORD error = GetLastError();
+  if (slot != nullptr) {
+    slot->store(nullptr);
+  }
+  SetLastError(error);
+  return result;
+}
+
 std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
                                      std::chrono::microseconds usec_timeout) {
   bool useTimeout = usec_timeout != std::chrono::microseconds::max();
@@ -189,17 +206,41 @@ std::errc shared_atomic32::wait_impl(std::uint32_t oldValue,
         std::min<long long>(ms, static_cast<long long>(INFINITE - 1)));
   }
 
-  bool polling = isCrossProcess(this) && timeoutMs > kCrossProcessPollMs;
-  if (polling) {
-    timeoutMs = kCrossProcessPollMs;
-  }
+  BOOL result;
+  DWORD error;
+  if (isCrossProcess(this) && timeoutMs > kCrossProcessPollMs) {
+    // Poll until the value changes or the caller's own timeout passes. Each
+    // poll must not look like a spurious wake: callers retry those with the
+    // same timeout, so a timed wait here would never time out.
+    auto deadline = std::chrono::steady_clock::now() +
+                    std::chrono::milliseconds(timeoutMs);
+    for (int poll = 1;; ++poll) {
+      // Now and then block and unblock again: that delivers the interrupts
+      // queued for this thread meanwhile (guest suspends, signals).
+      if (unblock && poll % 16 == 0) {
+        if (!g_scopedUnblock(false) || !g_scopedUnblock(true)) {
+          return std::errc::interrupted;
+        }
+      }
 
-  BOOL result = WaitOnAddress(this, &oldValue, sizeof(std::uint32_t), timeoutMs);
-  DWORD error = result ? ERROR_SUCCESS : GetLastError();
-  if (polling && !result && error == ERROR_TIMEOUT) {
-    // Not a timeout of the caller: look at the value again.
-    result = TRUE;
-    error = ERROR_SUCCESS;
+      result = waitOnAddress(this, &oldValue, kCrossProcessPollMs);
+      error = result ? ERROR_SUCCESS : GetLastError();
+      if (result || error != ERROR_TIMEOUT) {
+        break;
+      }
+      if (load(std::memory_order::relaxed) != oldValue) {
+        result = TRUE;
+        error = ERROR_SUCCESS;
+        break;
+      }
+      if (timeoutMs != INFINITE &&
+          std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+    }
+  } else {
+    result = waitOnAddress(this, &oldValue, timeoutMs);
+    error = result ? ERROR_SUCCESS : GetLastError();
   }
 
   if (unblock) {

@@ -1,3 +1,4 @@
+#include "CopyTrace.hpp"
 #include "Cache.hpp"
 #include "Device.hpp"
 #include "amdgpu/tiler.hpp"
@@ -13,6 +14,8 @@
 #include "shader/glsl.hpp"
 #include "shader/spv.hpp"
 #include "vk.hpp"
+#include <algorithm>
+#include <cstdlib>
 #include <cstddef>
 #include <cstring>
 #include <memory>
@@ -690,6 +693,9 @@ struct Cache::Entry : rx::RcBase {
   Cache::TagStorage *acquiredTag = nullptr;
   TagId tagId{};
   bool hasDelayedFlush = false;
+  // Set by release() when the write-back should be batched until the next
+  // EOP (Cache::markImageBufferDirty).
+  bool pendingEopFlush = false;
   rx::AddressRange addressRange;
   EntryType type;
   std::atomic<Access> acquiredAccess = Access::None;
@@ -772,6 +778,11 @@ struct CachedBuffer : Cache::Entry {
            .size = selfRange.size()});
     }
 
+    for (auto &region : regions) {
+      copytrace::record("buffer-update", (std::uint64_t)from->buffer.getHandle(),
+                        (std::uint64_t)buffer.getHandle(), region.srcOffset,
+                        region.dstOffset, region.size);
+    }
     vkCmdCopyBuffer(tag.getScheduler().getCommandBuffer(),
                     from->buffer.getHandle(), buffer.getHandle(),
                     regions.size(), regions.data());
@@ -780,6 +791,15 @@ struct CachedBuffer : Cache::Entry {
 
 struct CachedHostVisibleBuffer : CachedBuffer {
   using CachedBuffer::update;
+
+  // Last scheduler submission that may read this buffer on the GPU.
+  Scheduler *gpuUseScheduler = nullptr;
+  std::uint64_t gpuUseValue = 0;
+
+  bool inUseByGpu() const {
+    return gpuUseScheduler != nullptr &&
+           !gpuUseScheduler->isComplete(gpuUseValue);
+  }
 
   bool expensive() {
     return !rx::g_config.disableGpuCache &&
@@ -817,6 +837,13 @@ struct CachedHostVisibleBuffer : CachedBuffer {
 
     if (locked) {
       return false;
+    }
+
+    // The CPU copies what the GPU wrote; with async draws the write may still
+    // be in flight.
+    if (Cache::asyncDraws()) {
+      tag->getScheduler().submit();
+      tag->getScheduler().wait();
     }
 
     auto address =
@@ -858,7 +885,23 @@ struct CachedImageBuffer : Cache::Entry {
   unsigned height = 1;
   unsigned depth = 1;
 
-  bool expensive() { return false; }
+  // Whether writes to this buffer are flushed back to guest memory lazily
+  // (pages protected, copied back when the guest CPU or a GPU read in this
+  // cache needs them) instead of at every tag release.
+  bool expensive() {
+    static const bool delayedFlush = [] {
+      // Off by default: other processes' caches (e.g. GnmCompositor reading
+      // ShellUI's surface) don't see a write-back pending in this cache, so
+      // they read stale memory. RPCSX_GPU_DELAYED_FLUSH=1 enables it.
+      auto value = std::getenv("RPCSX_GPU_DELAYED_FLUSH");
+      return value != nullptr && value[0] == '1';
+    }();
+    if (!delayedFlush || rx::g_config.disableGpuCache) {
+      return false;
+    }
+
+    return !(isLinear() && info.totalTiledSize < rx::mem::pageSize);
+  }
 
   [[nodiscard]] bool isLinear() const {
     return tileMode.arrayMode() == kArrayModeLinearGeneral ||
@@ -934,6 +977,11 @@ struct CachedImageBuffer : Cache::Entry {
       });
     }
 
+    for (auto &region : regions) {
+      copytrace::record("imgbuf-read-linear", (std::uint64_t)tiledBuffer.handle,
+                        (std::uint64_t)buffer.getHandle(), region.srcOffset,
+                        region.dstOffset, region.size);
+    }
     vkCmdCopyBuffer(sched.getCommandBuffer(), tiledBuffer.handle,
                     buffer.getHandle(), regions.size(), regions.data());
   }
@@ -967,6 +1015,11 @@ struct CachedImageBuffer : Cache::Entry {
       });
     }
 
+    for (auto &region : regions) {
+      copytrace::record("imgbuf-write-linear", (std::uint64_t)buffer.getHandle(),
+                        (std::uint64_t)tiledBuffer.handle, region.srcOffset,
+                        region.dstOffset, region.size);
+    }
     vkCmdCopyBuffer(scheduler.getCommandBuffer(), buffer.getHandle(),
                     tiledBuffer.handle, regions.size(), regions.data());
   }
@@ -978,6 +1031,8 @@ struct CachedImageBuffer : Cache::Entry {
 
     hasDelayedFlush = false;
 
+    // getSubresource expects a range inside this entry.
+    range = range.intersection(addressRange);
     auto subresourceRange = getSubresource(range);
     auto beginOffset =
         info.getSubresourceInfo(subresourceRange.baseMipLevel).tiledOffset;
@@ -1009,6 +1064,13 @@ struct CachedImageBuffer : Cache::Entry {
     }
 
     if (locked) {
+      return false;
+    }
+
+    // Re-tiling the whole surface after every draw cost ~2.8 GB/s of GPU
+    // work for the system UI; write it back once, at the next EOP, instead.
+    if (Cache::syncFlushesAtEop() && Cache::batchWriteback()) {
+      pendingEopFlush = true;
       return false;
     }
 
@@ -1107,6 +1169,16 @@ struct CachedImage : Cache::Entry {
                           VK_IMAGE_LAYOUT_GENERAL,
                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, subresource);
 
+    for (auto &region : regions) {
+      copytrace::record("buffer-to-image", (std::uint64_t)imageBuffer.handle,
+                        (std::uint64_t)image.getHandle(), region.bufferOffset,
+                        region.bufferRowLength |
+                            (std::uint64_t(region.imageSubresource.mipLevel) << 32) |
+                            (std::uint64_t(region.imageSubresource.layerCount) << 48),
+                        region.imageExtent.width |
+                            (std::uint64_t(region.imageExtent.height) << 24) |
+                            (std::uint64_t(region.imageExtent.depth) << 48));
+    }
     vkCmdCopyBufferToImage(
         sched.getCommandBuffer(), imageBuffer.handle, image.getHandle(),
         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, regions.size(), regions.data());
@@ -1151,6 +1223,16 @@ struct CachedImage : Cache::Entry {
         scheduler.getCommandBuffer(), image, VK_IMAGE_LAYOUT_GENERAL,
         VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, subresourceRange);
 
+    for (auto &region : regions) {
+      copytrace::record("image-to-buffer", (std::uint64_t)imageBuffer.handle,
+                        (std::uint64_t)image.getHandle(), region.bufferOffset,
+                        region.bufferRowLength |
+                            (std::uint64_t(region.imageSubresource.mipLevel) << 32) |
+                            (std::uint64_t(region.imageSubresource.layerCount) << 48),
+                        region.imageExtent.width |
+                            (std::uint64_t(region.imageExtent.height) << 24) |
+                            (std::uint64_t(region.imageExtent.depth) << 48));
+    }
     vkCmdCopyImageToBuffer(scheduler.getCommandBuffer(), image.getHandle(),
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                            imageBuffer.handle, regions.size(), regions.data());
@@ -1168,7 +1250,7 @@ struct CachedImage : Cache::Entry {
     hasDelayedFlush = false;
 
     auto imageBuffer = tag.getImageBuffer(imageBufferKey, Access::Write);
-    write(scheduler, imageBuffer, range);
+    write(scheduler, imageBuffer, range.intersection(addressRange));
     return true;
   }
 
@@ -1188,6 +1270,28 @@ struct CachedImage : Cache::Entry {
 struct CachedImageView : Cache::Entry {
   vk::ImageView view;
 };
+
+// A T# pitch below its width is impossible on real hardware (seen with what
+// looks like a garbage descriptor on the initial setup's time zone screen).
+// Copying with bufferRowLength < width made the NVIDIA copy engine fault
+// (Xid 39) and the GPU thread hang, so clamp it.
+static std::uint32_t sanitizePitch(const gnm::TBuffer &tbuffer) {
+  std::uint32_t pitch = tbuffer.pitch + 1u;
+  std::uint32_t width = tbuffer.width + 1u;
+  if (pitch < width) {
+    static std::atomic<int> reported{0};
+    if (reported.fetch_add(1, std::memory_order::relaxed) < 8) {
+      std::fprintf(stderr,
+                   "[gpu] T# at %#llx: pitch %u < width %u (height %u, dfmt "
+                   "%u, tiling %u); using the width\n",
+                   (unsigned long long)tbuffer.address(), pitch, width,
+                   unsigned(tbuffer.height + 1u), unsigned(tbuffer.dfmt),
+                   unsigned(tbuffer.tiling_idx));
+    }
+    return width;
+  }
+  return pitch;
+}
 
 ImageViewKey ImageViewKey::createFrom(const gnm::TBuffer &tbuffer) {
   std::uint32_t width = tbuffer.width + 1u;
@@ -1232,7 +1336,7 @@ ImageViewKey ImageViewKey::createFrom(const gnm::TBuffer &tbuffer) {
               .height = height,
               .depth = depth,
           },
-      .pitch = tbuffer.pitch + 1u,
+      .pitch = sanitizePitch(tbuffer),
       .baseMipLevel = static_cast<std::uint32_t>(tbuffer.base_level),
       .mipCount = tbuffer.last_level - tbuffer.base_level + 1u,
       .baseArrayLayer = static_cast<std::uint32_t>(tbuffer.base_array),
@@ -1289,7 +1393,7 @@ ImageKey ImageKey::createFrom(const gnm::TBuffer &tbuffer) {
               .height = height,
               .depth = depth,
           },
-      .pitch = tbuffer.pitch + 1u,
+      .pitch = sanitizePitch(tbuffer),
       .baseMipLevel = static_cast<std::uint32_t>(tbuffer.base_level),
       .mipCount = tbuffer.last_level - tbuffer.base_level + 1u,
       .baseArrayLayer = 0,
@@ -1330,7 +1434,7 @@ ImageBufferKey ImageBufferKey::createFrom(const gnm::TBuffer &tbuffer) {
               .height = tbuffer.height + 1u,
               .depth = tbuffer.depth + 1u,
           },
-      .pitch = tbuffer.pitch + 1u,
+      .pitch = sanitizePitch(tbuffer),
       .baseMipLevel = static_cast<std::uint32_t>(tbuffer.base_level),
       .mipCount = tbuffer.last_level - tbuffer.base_level + 1u,
       .baseArrayLayer = static_cast<std::uint32_t>(tbuffer.base_array),
@@ -1418,13 +1522,23 @@ Cache::Shader Cache::Tag::getShader(const ShaderKey &key,
       return {};
     }
 
-    converted->info.resources.dump();
-    if (!shader::spv::validate(converted->spv)) {
+    // Dumping every shader as GLSL took most of the time of the first
+    // frames: only when asked for.
+    static const bool dumpShaders = std::getenv("RPCSX_DUMP_SHADERS") != nullptr;
+    if (dumpShaders) {
+      converted->info.resources.dump();
+    }
+    // The only validation failures seen (ShellUI) are switch cases that fall
+    // through to a case listed earlier, which drivers accept, so the result
+    // only matters for a dump. Validating took ~150 ms on big ShellUI shaders.
+    if (dumpShaders && !shader::spv::validate(converted->spv)) {
       shader::spv::dump(converted->spv, true);
-      return {};
     }
 
-    rx::print(stderr, "{}", shader::glsl::decompile(converted->spv));
+    if (dumpShaders) {
+      rx::print(stderr, "{}", shader::glsl::decompile(converted->spv));
+    }
+
     // if (auto opt = shader::spv::optimize(converted->spv)) {
     //   converted->spv = std::move(*opt);
     //   std::fprintf(stderr, "opt: %s",
@@ -1547,6 +1661,14 @@ Cache::Sampler Cache::Tag::getSampler(const SamplerKey &key) {
 }
 
 Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
+  // Image write-backs batched until EOP must land before anything in this
+  // process reads that memory, even when its buffer is already cached.
+  if ((access & Access::Read) != Access::None &&
+      mParent->flushDirtyImageBuffers(*this, range)) {
+    mScheduler->submit();
+    mScheduler->wait();
+  }
+
   auto &table = mParent->getTable(EntryType::HostVisibleBuffer);
   auto it = table.queryArea(range.beginAddress());
 
@@ -1598,6 +1720,38 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
         getScheduler().wait();
       }
 
+      // The CPU is about to overwrite the whole buffer from guest memory. If
+      // an earlier draw may still read it on the GPU, give this range a fresh
+      // buffer instead of waiting; the old one stays alive in that draw's tag
+      // storage until the GPU is done with it.
+      static const bool copyOnWrite = [] {
+        auto value = std::getenv("RPCSX_GPU_COPY_ON_WRITE");
+        return value == nullptr || value[0] != '0';
+      }();
+      if (Cache::asyncDraws() && copyOnWrite && cached->inUseByGpu()) {
+        auto fresh = std::make_shared<CachedHostVisibleBuffer>();
+        fresh->addressRange = addressRange;
+        fresh->buffer = vk::Buffer::Allocate(
+            vk::getHostVisibleMemory(), addressRange.size(),
+            VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
+                VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT |
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+
+        // Hand the acquisition over from the old entry to the fresh one.
+        cached->acquiredTag = nullptr;
+        cached->acquiredAccess.store(Access::None, std::memory_order::release);
+        cached->acquiredAccess.notify_one();
+
+        it.get() = fresh;
+        mStorage->mAcquiredMemoryResources.push_back(fresh);
+        cached = fresh.get();
+        cached->acquire(this, access);
+      } else if (Cache::asyncDraws() && cached->inUseByGpu()) {
+        getScheduler().wait();
+      }
+
       mParent->trackUpdate(
           EntryType::HostVisibleBuffer, addressRange, it.get(), getReadId(),
           (access & Access::Write) == Access::None && cached->expensive());
@@ -1606,6 +1760,9 @@ Cache::Buffer Cache::Tag::getBuffer(rx::AddressRange range, Access access) {
                      memory.getPointer(addressRange.beginAddress()));
     }
   }
+
+  cached->gpuUseScheduler = &getScheduler();
+  cached->gpuUseValue = getScheduler().getNextSubmitValue();
 
   auto offset = range.beginAddress() - addressRange.beginAddress();
   return {
@@ -1936,7 +2093,9 @@ Cache::ImageBuffer Cache::Tag::getImageBuffer(const ImageBufferKey &key,
   auto cached = std::static_pointer_cast<CachedImageBuffer>(it.get());
   cached->acquire(this, access);
 
-  if ((access & Access::Read) != Access::None) {
+  // A buffer with a pending write-back holds newer data than guest memory;
+  // refreshing it from memory would load stale contents.
+  if ((access & Access::Read) != Access::None && !cached->hasDelayedFlush) {
     if (!cached->expensive() ||
         testHostInvalidations(getDevice(), mParent->mVmId, range.beginAddress(),
                               range.size()) ||
@@ -2198,8 +2357,15 @@ int Cache::Tag::compareMemory(const void *source, rx::AddressRange range) {
 
 void Cache::GraphicsTag::release() {
   if (mAcquiredGraphicsDescriptorSet + 1 != 0) {
-    getCache()->mGraphicsDescriptorSetPool.release(
-        mAcquiredGraphicsDescriptorSet);
+    auto cache = getCache();
+    auto index = mAcquiredGraphicsDescriptorSet;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mGraphicsDescriptorSetPool.release(index);
+      });
+    } else {
+      cache->mGraphicsDescriptorSetPool.release(index);
+    }
     mAcquiredGraphicsDescriptorSet = -1;
   }
 
@@ -2208,8 +2374,15 @@ void Cache::GraphicsTag::release() {
 
 void Cache::ComputeTag::release() {
   if (mAcquiredComputeDescriptorSet + 1 != 0) {
-    getCache()->mComputeDescriptorSetPool.release(
-        mAcquiredComputeDescriptorSet);
+    auto cache = getCache();
+    auto index = mAcquiredComputeDescriptorSet;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mComputeDescriptorSetPool.release(index);
+      });
+    } else {
+      cache->mComputeDescriptorSetPool.release(index);
+    }
     mAcquiredComputeDescriptorSet = -1;
   }
 
@@ -2224,12 +2397,28 @@ void Cache::Tag::release() {
   unlock();
 
   if (mAcquiredMemoryTable + 1 != 0) {
-    getCache()->mMemoryTablePool.release(mAcquiredMemoryTable);
+    auto cache = getCache();
+    auto index = mAcquiredMemoryTable;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mMemoryTablePool.release(index);
+      });
+    } else {
+      cache->mMemoryTablePool.release(index);
+    }
     mAcquiredMemoryTable = -1;
   }
 
   if (mAcquiredImageMemoryTable + 1 != 0) {
-    getCache()->mMemoryTablePool.release(mAcquiredImageMemoryTable);
+    auto cache = getCache();
+    auto index = mAcquiredImageMemoryTable;
+    if (Cache::asyncDraws()) {
+      cache->deferUntilGpuDone(*mScheduler, [cache, index] {
+        cache->mMemoryTablePool.release(index);
+      });
+    } else {
+      cache->mMemoryTablePool.release(index);
+    }
     mAcquiredImageMemoryTable = -1;
   }
 
@@ -2249,6 +2438,8 @@ void Cache::Tag::release() {
   if (hasSubmits) {
     hasSubmits = false;
     mScheduler->submit();
+    // Not removable yet: skipping this wait stalls the GPU thread in a
+    // semaphore wait within a minute of boot.
     mScheduler->wait();
   }
 
@@ -2258,6 +2449,10 @@ void Cache::Tag::release() {
     if (resource->release(this)) {
       hasSubmits = true;
     }
+    if (resource->pendingEopFlush) {
+      resource->pendingEopFlush = false;
+      mParent->markImageBufferDirty(*mScheduler, resource);
+    }
 
     tmpResources.push_back(std::move(resource));
   }
@@ -2265,7 +2460,12 @@ void Cache::Tag::release() {
   if (hasSubmits) {
     hasSubmits = false;
     mScheduler->submit();
-    mScheduler->wait();
+    if (Cache::syncFlushesAtEop()) {
+      mParent->deferFlushWait(*mScheduler, std::move(tmpResources));
+      tmpResources.clear();
+    } else {
+      mScheduler->wait();
+    }
   }
 
   while (!mStorage->mAcquiredMemoryResources.empty()) {
@@ -2275,10 +2475,19 @@ void Cache::Tag::release() {
     tmpResources.push_back(std::move(resource));
   }
 
-  mStorage->clear();
+  auto storage = mStorage;
   auto storageIndex = mStorage - mParent->mTagStorages;
   mStorage = nullptr;
-  mParent->mTagStoragePool.release(storageIndex);
+  if (Cache::asyncDraws()) {
+    auto cache = mParent;
+    cache->deferUntilGpuDone(*mScheduler, [cache, storage, storageIndex] {
+      storage->clear();
+      cache->mTagStoragePool.release(storageIndex);
+    });
+  } else {
+    storage->clear();
+    mParent->mTagStoragePool.release(storageIndex);
+  }
 }
 
 Cache::Shader
@@ -2870,6 +3079,140 @@ void Cache::trackUpdate(EntryType type, rx::AddressRange range,
 
   if (watchChanges) {
     mDevice->watchWrites(mVmId, range.beginAddress(), range.size());
+  }
+}
+
+bool Cache::syncFlushesAtEop() {
+  // On by default; RPCSX_GPU_SYNC_AT_EOP=0 waits after every tag release.
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_SYNC_AT_EOP");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
+void Cache::deferFlushWait(Scheduler &scheduler,
+                           std::vector<std::shared_ptr<Entry>> resources) {
+  std::lock_guard lock(mDeferredFlushMtx);
+  if (std::find(mDeferredFlushSchedulers.begin(),
+                mDeferredFlushSchedulers.end(),
+                &scheduler) == mDeferredFlushSchedulers.end()) {
+    mDeferredFlushSchedulers.push_back(&scheduler);
+  }
+  for (auto &resource : resources) {
+    mDeferredFlushResources.push_back(std::move(resource));
+  }
+}
+
+bool Cache::batchWriteback() {
+  // Experimental, off by default: the system UI still renders wrong with it
+  // (some reader sees a surface before its write-back). Set
+  // RPCSX_GPU_BATCH_WRITEBACK=1 to write image buffers back once per EOP.
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_BATCH_WRITEBACK");
+    return value != nullptr && value[0] == '1';
+  }();
+  return enabled;
+}
+
+void Cache::markImageBufferDirty(Scheduler &scheduler,
+                                 std::shared_ptr<Entry> entry) {
+  std::lock_guard lock(mDeferredFlushMtx);
+  for (auto &[sched, dirty] : mDirtyImageBuffers) {
+    if (dirty == entry) {
+      return;
+    }
+  }
+  mDirtyImageBuffers.emplace_back(&scheduler, std::move(entry));
+}
+
+bool Cache::flushDirtyImageBuffers(Tag &tag, rx::AddressRange range) {
+  std::vector<std::shared_ptr<Entry>> overlapping;
+  {
+    std::lock_guard lock(mDeferredFlushMtx);
+    if (mDirtyImageBuffers.empty()) {
+      return false;
+    }
+    std::erase_if(mDirtyImageBuffers, [&](auto &dirty) {
+      if (!dirty.second->addressRange.intersects(range)) {
+        return false;
+      }
+      overlapping.push_back(dirty.second);
+      return true;
+    });
+  }
+
+  bool flushed = false;
+  for (auto &entry : overlapping) {
+    auto imageBuffer = static_cast<CachedImageBuffer *>(entry.get());
+    if (imageBuffer->flush(tag, tag.getScheduler(), imageBuffer->addressRange)) {
+      flushed = true;
+    }
+  }
+  return flushed;
+}
+
+void Cache::waitDeferredFlushes(bool flushDirty) {
+  if (flushDirty) {
+    std::vector<std::pair<Scheduler *, std::shared_ptr<Entry>>> dirty;
+    {
+      std::lock_guard lock(mDeferredFlushMtx);
+      dirty.swap(mDirtyImageBuffers);
+    }
+    for (auto &[scheduler, entry] : dirty) {
+      auto tag = createTag(*scheduler);
+      auto imageBuffer = static_cast<CachedImageBuffer *>(entry.get());
+      if (imageBuffer->flush(tag, *scheduler, imageBuffer->addressRange)) {
+        scheduler->submit();
+        deferFlushWait(*scheduler, {entry});
+      }
+    }
+  }
+
+  std::vector<Scheduler *> schedulers;
+  std::vector<std::shared_ptr<Entry>> resources;
+  std::vector<std::function<void()>> releases;
+  {
+    std::lock_guard lock(mDeferredFlushMtx);
+    schedulers.swap(mDeferredFlushSchedulers);
+    resources.swap(mDeferredFlushResources);
+    releases.swap(mDeferredReleases);
+  }
+  for (auto scheduler : schedulers) {
+    scheduler->wait();
+  }
+  for (auto &release : releases) {
+    release();
+  }
+}
+
+bool Cache::asyncDraws() {
+  // On by default; RPCSX_GPU_ASYNC_DRAWS=0 waits for the GPU after each draw.
+  static const bool enabled = [] {
+    auto value = std::getenv("RPCSX_GPU_ASYNC_DRAWS");
+    return value == nullptr || value[0] != '0';
+  }();
+  return enabled;
+}
+
+void Cache::deferUntilGpuDone(Scheduler &scheduler, std::function<void()> fn) {
+  // Few enough that the pools (64 memory tables, 128 descriptor sets and tag
+  // storages) never run out while releases are pending.
+  constexpr std::size_t kMaxPendingReleases = 16;
+  bool drain;
+  {
+    std::lock_guard lock(mDeferredFlushMtx);
+    if (std::find(mDeferredFlushSchedulers.begin(),
+                  mDeferredFlushSchedulers.end(),
+                  &scheduler) == mDeferredFlushSchedulers.end()) {
+      mDeferredFlushSchedulers.push_back(&scheduler);
+    }
+    mDeferredReleases.push_back(std::move(fn));
+    drain = mDeferredReleases.size() >= kMaxPendingReleases;
+  }
+  if (drain) {
+    // Called from inside Tag::release: acquired entries can't be flushed here.
+    waitDeferredFlushes(false);
   }
 }
 

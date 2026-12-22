@@ -1,3 +1,4 @@
+#include "CopyTrace.hpp"
 #include "Device.hpp"
 #include "FlipPipeline.hpp"
 #include "Renderer.hpp"
@@ -19,9 +20,15 @@
 #include "shaders/rdna-semantic-spirv.hpp"
 #include "vk.hpp"
 #include <chrono>
+#include <map>
 #include <cstdio>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include <cstdlib>
 #include <rpcsx/host/File.hpp>
+#include <utility>
+#include <fcntl.h>
 #include <set>
 #include <stop_token>
 #include <thread>
@@ -46,6 +53,15 @@ static VKAPI_ATTR VkBool32 VKAPI_CALL debugUtilsMessageCallback(
   return VK_FALSE;
 }
 
+// Time the GPU thread spends blocked in window-system calls, reported with the
+// periodic flip line (the same thread processes every command ring).
+static double gPollMs = 0, gAcquireMs = 0, gPresentMs = 0;
+static double msSince(std::chrono::steady_clock::time_point start) {
+  return std::chrono::duration<double, std::milli>(
+             std::chrono::steady_clock::now() - start)
+      .count();
+}
+
 enum class DisplayEvent : std::uint16_t {
   Flip = 6,
   VBlank = 7,
@@ -67,6 +83,19 @@ static vk::Context createVkContext(Device *device) {
   bool enableValidation = rx::g_config.validateGpu;
 
   for (std::size_t process = 0; process < 6; ++process) {
+#ifdef _WIN32
+    // Windows already has heaps, stacks and system pages in the first range
+    // (and reserved it early, as guest processes do): those stay the host's.
+    auto used = rx::mem::reserveAvailable(
+        reinterpret_cast<void *>(orbis::kMinAddress +
+                                 orbis::kMaxAddress * process),
+        orbis::kMaxAddress - orbis::kMinAddress);
+    for (auto [begin, end] : used) {
+      std::println(stderr, "GPU: {:#x}-{:#x} is used by the host", begin,
+                   end);
+    }
+    continue;
+#endif
     if (!rx::mem::reserve(
             reinterpret_cast<void *>(orbis::kMinAddress +
                                      orbis::kMaxAddress * process),
@@ -376,168 +405,207 @@ void Device::start() {
             }
             return {};
           });
+
+      // GnmCompositor's event handler uses the 0x84 "clock set" graphics
+      // event as its tick. It used to stay triggered forever (spinning the
+      // handler at ~200k kevent calls/s); it is now edge triggered, so
+      // re-arm it once per vblank instead.
+      orbis::g_context->deviceEventEmitter->emit(
+          orbis::kEvFiltGraphicsCore,
+          [](orbis::KNote *note) -> std::optional<orbis::intptr_t> {
+            if (note->event.ident == 0x84) {
+              return note->event.data;
+            }
+            return {};
+          });
     }
   });
 
-  uint32_t gpIndex = -1;
-  GLFWgamepadstate gpState;
+  // Joysticks that GLFW reports as gamepads; logged once when they appear.
+  std::array<bool, GLFW_JOYSTICK_LAST + 1> gamepadSeen{};
 
   glfwShowWindow(window);
 
-  while (true) {
-    glfwPollEvents();
+  // F11 or Alt+Enter: full screen, so the 1920x1080 image is shown pixel
+  // for pixel instead of scaled into the window's client area.
+  bool fullScreenKeyDown = false;
+  int windowedPos[2]{};
+  int windowedSize[2]{1920, 1080};
 
-    if (gpIndex > GLFW_JOYSTICK_LAST) {
-      for (int i = 0; i <= GLFW_JOYSTICK_LAST; ++i) {
-        if (glfwJoystickIsGamepad(i) == GLFW_TRUE) {
-          rx::print("Gamepad \"{}\" activated", glfwGetGamepadName(i));
-          gpIndex = i;
-          break;
+  // Window events and pads are read every 4 ms. Reading them on every pass
+  // (XInput/HID queries go to the kernel) took most of this thread, which is
+  // also the one that runs the GPU command rings.
+  auto nextInputPoll = std::chrono::steady_clock::now();
+
+  while (true) {
+    if (auto now = std::chrono::steady_clock::now(); now < nextInputPoll) {
+      processPipes();
+      continue;
+    } else {
+      nextInputPoll = now + std::chrono::milliseconds(4);
+    }
+
+    {
+      auto pollStart = std::chrono::steady_clock::now();
+      glfwPollEvents();
+      gPollMs += msSince(pollStart);
+    }
+
+    bool fullScreenKey =
+        glfwGetKey(window, GLFW_KEY_F11) == GLFW_PRESS ||
+        (glfwGetKey(window, GLFW_KEY_ENTER) == GLFW_PRESS &&
+         (glfwGetKey(window, GLFW_KEY_LEFT_ALT) == GLFW_PRESS ||
+          glfwGetKey(window, GLFW_KEY_RIGHT_ALT) == GLFW_PRESS));
+    if (fullScreenKey && !fullScreenKeyDown) {
+      if (glfwGetWindowMonitor(window) == nullptr) {
+        glfwGetWindowPos(window, &windowedPos[0], &windowedPos[1]);
+        glfwGetWindowSize(window, &windowedSize[0], &windowedSize[1]);
+        auto monitor = glfwGetPrimaryMonitor();
+        auto mode = glfwGetVideoMode(monitor);
+        glfwSetWindowMonitor(window, monitor, 0, 0, mode->width, mode->height,
+                             mode->refreshRate);
+      } else {
+        glfwSetWindowMonitor(window, nullptr, windowedPos[0], windowedPos[1],
+                             windowedSize[0], windowedSize[1], 0);
+      }
+    }
+    fullScreenKeyDown = fullScreenKey;
+
+    // Start every frame from a neutral pad, then merge the keyboard and every
+    // connected gamepad into it, so any of them can drive the system UI.
+    kbPadState.leftStickX = 0x80;
+    kbPadState.leftStickY = 0x80;
+    kbPadState.rightStickX = 0x80;
+    kbPadState.rightStickY = 0x80;
+    kbPadState.l2 = 0;
+    kbPadState.r2 = 0;
+    kbPadState.buttons = 0;
+
+    auto key = [&](int glfwKey) {
+      return glfwGetKey(window, glfwKey) == GLFW_PRESS;
+    };
+
+    if (key(GLFW_KEY_A)) {
+      kbPadState.leftStickX = 0;
+    } else if (key(GLFW_KEY_D)) {
+      kbPadState.leftStickX = 0xff;
+    }
+    if (key(GLFW_KEY_W)) {
+      kbPadState.leftStickY = 0;
+    } else if (key(GLFW_KEY_S)) {
+      kbPadState.leftStickY = 0xff;
+    }
+    if (key(GLFW_KEY_O)) {
+      kbPadState.rightStickY = 0;
+    } else if (key(GLFW_KEY_L)) {
+      kbPadState.rightStickY = 0xff;
+    }
+    if (key(GLFW_KEY_K)) {
+      kbPadState.rightStickX = 0;
+    } else if (key(GLFW_KEY_SEMICOLON)) {
+      kbPadState.rightStickX = 0xff;
+    }
+
+    static const std::pair<int, uint32_t> kbmap[] = {
+        {GLFW_KEY_UP, kPadBtnUp},           {GLFW_KEY_DOWN, kPadBtnDown},
+        {GLFW_KEY_LEFT, kPadBtnLeft},       {GLFW_KEY_RIGHT, kPadBtnRight},
+        {GLFW_KEY_Z, kPadBtnSquare},        {GLFW_KEY_X, kPadBtnCross},
+        {GLFW_KEY_C, kPadBtnCircle},        {GLFW_KEY_V, kPadBtnTriangle},
+        {GLFW_KEY_Q, kPadBtnL1},            {GLFW_KEY_E, kPadBtnL2},
+        {GLFW_KEY_F, kPadBtnL3},            {GLFW_KEY_ESCAPE, kPadBtnPs},
+        {GLFW_KEY_I, kPadBtnR1},            {GLFW_KEY_P, kPadBtnR2},
+        {GLFW_KEY_APOSTROPHE, kPadBtnR3},   {GLFW_KEY_ENTER, kPadBtnOptions},
+    };
+    for (auto [glfwKey, button] : kbmap) {
+      if (key(glfwKey)) {
+        kbPadState.buttons |= button;
+      }
+    }
+    if (kbPadState.buttons & kPadBtnL2) {
+      kbPadState.l2 = 0xff;
+    }
+    if (kbPadState.buttons & kPadBtnR2) {
+      kbPadState.r2 = 0xff;
+    }
+
+    // Keep whichever source pushes an axis furthest from its center.
+    auto mergeStick = [](uint8_t &dst, float axis) {
+      uint8_t value = axis * 127.5f + 127.5f;
+      if (std::abs(int(value) - 0x80) > std::abs(int(dst) - 0x80)) {
+        dst = value;
+      }
+    };
+    auto mergeTrigger = [](uint8_t &dst, float axis) {
+      uint8_t value = (axis + 1.0f) * 127.5f;
+      dst = std::max(dst, value);
+    };
+
+    static const uint32_t gpmap[GLFW_GAMEPAD_BUTTON_LAST + 1] = {
+        [GLFW_GAMEPAD_BUTTON_A] = kPadBtnCross,
+        [GLFW_GAMEPAD_BUTTON_B] = kPadBtnCircle,
+        [GLFW_GAMEPAD_BUTTON_X] = kPadBtnSquare,
+        [GLFW_GAMEPAD_BUTTON_Y] = kPadBtnTriangle,
+        [GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] = kPadBtnL1,
+        [GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = kPadBtnR1,
+        // Share/Back has no PS4 pad bit; use it as the touchpad click.
+        [GLFW_GAMEPAD_BUTTON_BACK] = kPadBtnTouchPad,
+        [GLFW_GAMEPAD_BUTTON_START] = kPadBtnOptions,
+        // The PS button: needed e.g. on the "connect the DUALSHOCK 4,
+        // then press the PS button" system screen.
+        [GLFW_GAMEPAD_BUTTON_GUIDE] = kPadBtnPs,
+        [GLFW_GAMEPAD_BUTTON_LEFT_THUMB] = kPadBtnL3,
+        [GLFW_GAMEPAD_BUTTON_RIGHT_THUMB] = kPadBtnR3,
+        [GLFW_GAMEPAD_BUTTON_DPAD_UP] = kPadBtnUp,
+        [GLFW_GAMEPAD_BUTTON_DPAD_RIGHT] = kPadBtnRight,
+        [GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = kPadBtnDown,
+        [GLFW_GAMEPAD_BUTTON_DPAD_LEFT] = kPadBtnLeft};
+
+    for (int jid = 0; jid <= GLFW_JOYSTICK_LAST; ++jid) {
+      if (glfwJoystickIsGamepad(jid) != GLFW_TRUE) {
+        gamepadSeen[jid] = false;
+        continue;
+      }
+      if (!gamepadSeen[jid]) {
+        gamepadSeen[jid] = true;
+        rx::print("Gamepad {} \"{}\" activated\n", jid,
+                  glfwGetGamepadName(jid));
+      }
+
+      GLFWgamepadstate gpState;
+      if (glfwGetGamepadState(jid, &gpState) != GLFW_TRUE) {
+        continue;
+      }
+
+      mergeStick(kbPadState.leftStickX, gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_X]);
+      mergeStick(kbPadState.leftStickY, gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_Y]);
+      mergeStick(kbPadState.rightStickX,
+                 gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_X]);
+      mergeStick(kbPadState.rightStickY,
+                 gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y]);
+      mergeTrigger(kbPadState.l2,
+                   gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER]);
+      mergeTrigger(kbPadState.r2,
+                   gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER]);
+
+      for (int i = 0; i <= GLFW_GAMEPAD_BUTTON_LAST; ++i) {
+        if (gpState.buttons[i] == GLFW_PRESS) {
+          kbPadState.buttons |= gpmap[i];
         }
       }
-    } else if (gpIndex <= GLFW_JOYSTICK_LAST) {
-      if (!glfwJoystickIsGamepad(gpIndex)) {
-        gpIndex = -1;
+
+      // XInput hides the Xbox/guide button: View+Menu together is PS.
+      if (gpState.buttons[GLFW_GAMEPAD_BUTTON_BACK] == GLFW_PRESS &&
+          gpState.buttons[GLFW_GAMEPAD_BUTTON_START] == GLFW_PRESS) {
+        kbPadState.buttons &= ~(kPadBtnTouchPad | kPadBtnOptions);
+        kbPadState.buttons |= kPadBtnPs;
       }
     }
 
-    if (gpIndex <= GLFW_JOYSTICK_LAST) {
-      if (glfwGetGamepadState(gpIndex, &gpState) == GLFW_TRUE) {
-        kbPadState.leftStickX =
-            gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_X] * 127.5f + 127.5f;
-        kbPadState.leftStickY =
-            gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_Y] * 127.5f + 127.5f;
-        kbPadState.rightStickX =
-            gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_X] * 127.5f + 127.5f;
-        kbPadState.rightStickY =
-            gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_Y] * 127.5f + 127.5f;
-        kbPadState.l2 =
-            (gpState.axes[GLFW_GAMEPAD_AXIS_LEFT_TRIGGER] + 1.0f) * 127.5f;
-        kbPadState.r2 =
-            (gpState.axes[GLFW_GAMEPAD_AXIS_RIGHT_TRIGGER] + 1.0f) * 127.5f;
-        kbPadState.buttons = 0;
-
-        if (kbPadState.l2 == 0xFF) {
-          kbPadState.buttons |= kPadBtnL2;
-        }
-
-        if (kbPadState.r2 == 0xFF) {
-          kbPadState.buttons |= kPadBtnR2;
-        }
-
-        static const uint32_t gpmap[GLFW_GAMEPAD_BUTTON_LAST + 1] = {
-            [GLFW_GAMEPAD_BUTTON_A] = kPadBtnCross,
-            [GLFW_GAMEPAD_BUTTON_B] = kPadBtnCircle,
-            [GLFW_GAMEPAD_BUTTON_X] = kPadBtnSquare,
-            [GLFW_GAMEPAD_BUTTON_Y] = kPadBtnTriangle,
-            [GLFW_GAMEPAD_BUTTON_LEFT_BUMPER] = kPadBtnL1,
-            [GLFW_GAMEPAD_BUTTON_RIGHT_BUMPER] = kPadBtnR1,
-            // Share/Back has no PS4 pad bit; use it as the touchpad click.
-            [GLFW_GAMEPAD_BUTTON_BACK] = kPadBtnTouchPad,
-            [GLFW_GAMEPAD_BUTTON_START] = kPadBtnOptions,
-            // The PS button: needed e.g. on the "connect the DUALSHOCK 4,
-            // then press the PS button" system screen.
-            [GLFW_GAMEPAD_BUTTON_GUIDE] = kPadBtnPs,
-            [GLFW_GAMEPAD_BUTTON_LEFT_THUMB] = kPadBtnL3,
-            [GLFW_GAMEPAD_BUTTON_RIGHT_THUMB] = kPadBtnR3,
-            [GLFW_GAMEPAD_BUTTON_DPAD_UP] = kPadBtnUp,
-            [GLFW_GAMEPAD_BUTTON_DPAD_RIGHT] = kPadBtnRight,
-            [GLFW_GAMEPAD_BUTTON_DPAD_DOWN] = kPadBtnDown,
-            [GLFW_GAMEPAD_BUTTON_DPAD_LEFT] = kPadBtnLeft};
-
-        for (int i = 0; i <= GLFW_GAMEPAD_BUTTON_LAST; ++i) {
-          if (gpState.buttons[i] == GLFW_PRESS) {
-            kbPadState.buttons |= gpmap[i];
-          }
-        }
-
-        // Keep Escape as a PS button fallback while a gamepad is active (some
-        // pads/drivers don't expose the guide button).
-        if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-          kbPadState.buttons |= kPadBtnPs;
-        }
-      }
-    } else {
-      kbPadState.leftStickX = 0x80;
-      kbPadState.leftStickY = 0x80;
-      kbPadState.rightStickX = 0x80;
-      kbPadState.rightStickY = 0x80;
-      kbPadState.buttons = 0;
-
-      if (glfwGetKey(window, GLFW_KEY_A) == GLFW_PRESS) {
-        kbPadState.leftStickX = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_D) == GLFW_PRESS) {
-        kbPadState.leftStickX = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_W) == GLFW_PRESS) {
-        kbPadState.leftStickY = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_S) == GLFW_PRESS) {
-        kbPadState.leftStickY = 0xff;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_O) == GLFW_PRESS) {
-        kbPadState.rightStickY = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_L) == GLFW_PRESS) {
-        kbPadState.rightStickY = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_K) == GLFW_PRESS) {
-        kbPadState.rightStickX = 0;
-      } else if (glfwGetKey(window, GLFW_KEY_SEMICOLON) == GLFW_PRESS) {
-        kbPadState.rightStickX = 0xff;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_UP) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnUp;
-      }
-      if (glfwGetKey(window, GLFW_KEY_DOWN) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnDown;
-      }
-      if (glfwGetKey(window, GLFW_KEY_LEFT) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnLeft;
-      }
-      if (glfwGetKey(window, GLFW_KEY_RIGHT) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnRight;
-      }
-      if (glfwGetKey(window, GLFW_KEY_Z) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnSquare;
-      }
-      if (glfwGetKey(window, GLFW_KEY_X) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnCross;
-      }
-      if (glfwGetKey(window, GLFW_KEY_C) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnCircle;
-      }
-      if (glfwGetKey(window, GLFW_KEY_V) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnTriangle;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_Q) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnL1;
-      }
-      if (glfwGetKey(window, GLFW_KEY_E) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnL2;
-        kbPadState.l2 = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_F) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnL3;
-      }
-      if (glfwGetKey(window, GLFW_KEY_ESCAPE) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnPs;
-      }
-      if (glfwGetKey(window, GLFW_KEY_I) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnR1;
-      }
-      if (glfwGetKey(window, GLFW_KEY_P) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnR2;
-        kbPadState.r2 = 0xff;
-      }
-      if (glfwGetKey(window, GLFW_KEY_APOSTROPHE) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnR3;
-      }
-
-      if (glfwGetKey(window, GLFW_KEY_ENTER) == GLFW_PRESS) {
-        kbPadState.buttons |= kPadBtnOptions;
-      }
+    if (kbPadState.l2 == 0xff) {
+      kbPadState.buttons |= kPadBtnL2;
+    }
+    if (kbPadState.r2 == 0xff) {
+      kbPadState.buttons |= kPadBtnR2;
     }
 
     kbPadState.timestamp =
@@ -561,7 +629,25 @@ void Device::submitCommand(Ring &ring, std::span<const std::uint32_t> command) {
 
   std::scoped_lock lock(writeCommandMtx);
   if (ring.wptr + command.size() > ring.base + ring.size) {
-    while (ring.wptr != ring.rptr) {
+    // GraphicsPipe::processAllRings parks a ring it cannot finish in
+    // delayedRings and moves its rptr to wptr, so rptr == wptr does not mean
+    // the GPU has read everything: wait for those copies too, or the wrap
+    // overwrites commands not read yet (GnmCompositor then waits forever
+    // for an EOP and the screen stays black).
+    auto isRead = [&] {
+      if (ring.wptr != ring.rptr) {
+        return false;
+      }
+      for (auto &pipe : graphicsPipes) {
+        for (auto &delayed : pipe.delayedRings) {
+          if (delayed.base == ring.base && delayed.rptr != delayed.wptr) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+    while (!isRead()) {
     }
 
     for (auto it = ring.wptr; it < ring.base + ring.size; ++it) {
@@ -645,6 +731,9 @@ void Device::registerBufferAttribute(std::uint32_t pid,
     rx::die("out of buffer attributes {}", attr.attrId);
   }
 
+  std::println(stderr, "buffer attribute {} of pid {}: {}x{} pitch {} format {:#x} tiling {}",
+               attr.attrId, pid, attr.width, attr.height, attr.pitch,
+               attr.pixelFormat, attr.tilingMode);
   processInfo[pid].bufferAttributes[attr.attrId] = attr;
 }
 
@@ -760,6 +849,7 @@ void Device::onCommandBuffer(std::uint32_t pid, int cmdHeader,
 
 bool Device::processPipes() {
   bool allProcessed = true;
+
 
   commandPipe.processAllRings();
 
@@ -893,35 +983,143 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
 
   // std::printf("displaying buffer %lx\n", buffer.address);
 
+  // The guest frame is drawn into an offscreen "present slot" on the
+  // scheduler timeline, then copied to the swapchain image by a separate
+  // submission that waits for the swapchain acquire. Drawing straight into the
+  // swapchain image and joining the acquire semaphore into the scheduler
+  // timeline made every later GPU submission (all processes, every draw) wait
+  // for the window system to hand back an image, ~20 ms each time.
+  auto &slot = acquirePresentSlot(vk::context->swapchainExtent);
+
   auto cacheTag = getCacheTag(process.vmId, scheduler);
   auto &sched = cacheTag.getScheduler();
 
-  transitionImageLayout(sched.getCommandBuffer(), swapchainImage,
+  VkImageSubresourceRange colorRange{
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .levelCount = 1,
+      .layerCount = 1,
+  };
+
+  transitionImageLayout(sched.getCommandBuffer(), slot.image.getHandle(),
                         VK_IMAGE_LAYOUT_UNDEFINED,
-                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        {
-                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                            .levelCount = 1,
-                            .layerCount = 1,
-                        });
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, colorRange);
 
   amdgpu::flip(
       cacheTag, vk::context->swapchainExtent, buffer.address,
-      swapchainImageView, {bufferAttr.width, bufferAttr.height}, flipType,
+      slot.view.getHandle(), {bufferAttr.width, bufferAttr.height}, flipType,
       getDefaultTileModes()[bufferAttr.tilingMode != 0 ? 10 : 8], dfmt, nfmt);
 
-  transitionImageLayout(sched.getCommandBuffer(), swapchainImage,
+  transitionImageLayout(sched.getCommandBuffer(), slot.image.getHandle(),
                         VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-                        {
-                            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
-                            .levelCount = 1,
-                            .layerCount = 1,
-                        });
+                        VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, colorRange);
+
+  // Workaround for the system UI flicker: about one composited frame in eight,
+  // often several in a row,
+  // shows only the wallpaper, without the UI drawn over it (the compositor
+  // samples a ShellUI surface that is not finished). Sample a grid of the
+  // frame and skip frames (up to half a second) that have no bright pixel at
+  // all right after one that had several: the last good frame stays instead.
+  // shortcut: hides the symptom, not the race; remove once the compositor
+  // reads finished ShellUI surfaces. RPCSX_SHOW_ALL_FRAMES=1 turns it off.
+  static const bool showAllFrames = [] {
+    auto value = std::getenv("RPCSX_SHOW_ALL_FRAMES");
+    return value != nullptr && value[0] == '1';
+  }();
+  constexpr std::uint32_t kProbeColumns = 96;
+  constexpr std::uint32_t kProbeRows = 54;
+  static vk::Buffer probeBuffer;
+  if (!showAllFrames) {
+    if (probeBuffer.getHandle() == VK_NULL_HANDLE) {
+      probeBuffer = vk::Buffer::Allocate(vk::getHostVisibleMemory(),
+                                         kProbeColumns * kProbeRows * 4,
+                                         VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    }
+    std::vector<VkBufferImageCopy> regions;
+    regions.reserve(kProbeColumns * kProbeRows);
+    for (std::uint32_t row = 0; row < kProbeRows; ++row) {
+      for (std::uint32_t column = 0; column < kProbeColumns; ++column) {
+        regions.push_back({
+            .bufferOffset = (row * kProbeColumns + column) * 4ull,
+            .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                 .layerCount = 1},
+            .imageOffset = {std::int32_t((2 * column + 1) * slot.extent.width /
+                                         (2 * kProbeColumns)),
+                            std::int32_t((2 * row + 1) * slot.extent.height /
+                                         (2 * kProbeRows)),
+                            0},
+            .imageExtent = {1, 1, 1},
+        });
+      }
+    }
+    vkCmdCopyImageToBuffer(sched.getCommandBuffer(), slot.image.getHandle(),
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           probeBuffer.getHandle(), regions.size(),
+                           regions.data());
+  }
 
   sched.submit();
+  auto drawnValue = sched.getLastSubmitValue();
 
-  auto submitCompleteTask = scheduler.createExternalSubmit();
+  if (!showAllFrames) {
+    static int lastBright = 0;
+    static int skippedInRow = 0;
+    sched.wait();
+    auto data = reinterpret_cast<const std::uint8_t *>(probeBuffer.getData());
+    int bright = 0;
+    for (std::uint32_t i = 0; i < kProbeColumns * kProbeRows; ++i) {
+      auto pixel = data + i * 4;
+      if (pixel[0] > 150 && pixel[1] > 150 && pixel[2] > 150) {
+        ++bright;
+      }
+    }
+
+    bool skip = bright == 0 && lastBright >= 6 && skippedInRow < 15;
+    if (!skip) {
+      lastBright = bright;
+      skippedInRow = 0;
+    } else {
+      ++skippedInRow;
+      scheduler.then([=, this, vmId = process.vmId,
+                      cacheTag = std::move(cacheTag)] {
+        flipBuffer[vmId] = bufferIndex;
+        flipArg[vmId] = arg;
+        flipCount[vmId] = flipCount[vmId] + 1;
+
+        auto mem = RemoteMemory{vmId};
+        auto bufferInUse =
+            mem.getPointer<std::uint64_t>(bufferInUseAddress[vmId]);
+        if (bufferInUse != nullptr) {
+          bufferInUse[bufferIndex] = 0;
+        }
+      });
+      return false;
+    }
+  }
+
+  // Copy the slot to the swapchain image once it has been acquired.
+  VK_VERIFY(vkResetCommandBuffer(slot.commandBuffer, 0));
+  VkCommandBufferBeginInfo beginInfo{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  VK_VERIFY(vkBeginCommandBuffer(slot.commandBuffer, &beginInfo));
+  transitionImageLayout(slot.commandBuffer, swapchainImage,
+                        VK_IMAGE_LAYOUT_UNDEFINED,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, colorRange);
+  VkImageCopy region{
+      .srcSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                         .layerCount = 1},
+      .dstSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                         .layerCount = 1},
+      .extent = {slot.extent.width, slot.extent.height, 1},
+  };
+  vkCmdCopyImage(slot.commandBuffer, slot.image.getHandle(),
+                 VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, swapchainImage,
+                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+  transitionImageLayout(slot.commandBuffer, swapchainImage,
+                        VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, colorRange);
+  VK_VERIFY(vkEndCommandBuffer(slot.commandBuffer));
 
   {
     VkSemaphoreSubmitInfo waitSemSubmitInfos[] = {
@@ -929,43 +1127,46 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
             .semaphore = vk::context->presentCompleteSemaphore,
             .value = 1,
-            .stageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         },
         {
             .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = scheduler.getSemaphoreHandle(),
-            .value = submitCompleteTask - 1,
-            .stageMask = VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT,
+            .semaphore = sched.getSemaphoreHandle(),
+            .value = drawnValue,
+            .stageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
         },
     };
 
-    VkSemaphoreSubmitInfo signalSemSubmitInfos[] = {
-        {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = vk::context->renderCompleteSemaphore,
-            .value = 1,
-            .stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-        },
-        {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-            .semaphore = scheduler.getSemaphoreHandle(),
-            .value = submitCompleteTask,
-            .stageMask = VK_PIPELINE_STAGE_2_BOTTOM_OF_PIPE_BIT,
-        },
+    VkSemaphoreSubmitInfo signalSemSubmitInfo{
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
+        .semaphore = vk::context->renderCompleteSemaphore,
+        .value = 1,
+        .stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+    };
+
+    VkCommandBufferSubmitInfo commandBufferInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+        .commandBuffer = slot.commandBuffer,
     };
 
     VkSubmitInfo2 submitInfo{
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2,
         .waitSemaphoreInfoCount = 2,
         .pWaitSemaphoreInfos = waitSemSubmitInfos,
-        .signalSemaphoreInfoCount = 2,
-        .pSignalSemaphoreInfos = signalSemSubmitInfos,
+        .commandBufferInfoCount = 1,
+        .pCommandBufferInfos = &commandBufferInfo,
+        .signalSemaphoreInfoCount = 1,
+        .pSignalSemaphoreInfos = &signalSemSubmitInfo,
     };
 
+    VK_VERIFY(vkResetFences(vk::context->device, 1, &slot.fence));
     std::lock_guard queueLock(getQueueSubmitMutex());
-    vkQueueSubmit2(vk::context->presentQueue, 1, &submitInfo, VK_NULL_HANDLE);
+    VK_VERIFY(
+        vkQueueSubmit2(vk::context->presentQueue, 1, &submitInfo, slot.fence));
+    slot.inFlight = true;
   }
 
+  // The guest buffer may be reused once it has been drawn into the slot.
   scheduler.then([=, this, vmId = process.vmId,
                   cacheTag = std::move(cacheTag)] {
     flipBuffer[vmId] = bufferIndex;
@@ -982,6 +1183,64 @@ bool Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg,
   return true;
 }
 
+Device::PresentSlot &Device::acquirePresentSlot(VkExtent2D extent) {
+  if (presentCommandPool == VK_NULL_HANDLE) {
+    VkCommandPoolCreateInfo poolInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = vk::context->presentQueueFamily,
+    };
+    VK_VERIFY(vkCreateCommandPool(vk::context->device, &poolInfo,
+                                  vk::context->allocator,
+                                  &presentCommandPool));
+  }
+
+  auto &slot = presentSlots[nextPresentSlot];
+  nextPresentSlot = (nextPresentSlot + 1) % std::size(presentSlots);
+
+  if (slot.commandBuffer == VK_NULL_HANDLE) {
+    VkCommandBufferAllocateInfo allocInfo{
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = presentCommandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+    VK_VERIFY(vkAllocateCommandBuffers(vk::context->device, &allocInfo,
+                                       &slot.commandBuffer));
+    VkFenceCreateInfo fenceInfo{.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VK_VERIFY(vkCreateFence(vk::context->device, &fenceInfo,
+                            vk::context->allocator, &slot.fence));
+  }
+
+  // The copy that last read this slot must be done before it is redrawn.
+  if (slot.inFlight) {
+    VK_VERIFY(vkWaitForFences(vk::context->device, 1, &slot.fence, VK_TRUE,
+                              UINT64_MAX));
+    slot.inFlight = false;
+  }
+
+  if (slot.extent.width != extent.width ||
+      slot.extent.height != extent.height) {
+    slot.view = {};
+    slot.image = vk::Image::Allocate(
+        vk::getDeviceLocalMemory(), VK_IMAGE_TYPE_2D,
+        {extent.width, extent.height, 1}, 1, 1,
+        vk::context->swapchainColorFormat, VK_SAMPLE_COUNT_1_BIT,
+        VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    slot.view = vk::ImageView(VK_IMAGE_VIEW_TYPE_2D, slot.image.getHandle(),
+                              vk::context->swapchainColorFormat, {},
+                              {
+                                  .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                                  .levelCount = 1,
+                                  .layerCount = 1,
+                              });
+    slot.extent = extent;
+  }
+
+  return slot;
+}
+
 void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
   auto recreateSwapchain = [this] {
     int width;
@@ -992,6 +1251,21 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
         .height = static_cast<uint32_t>(height),
     });
   };
+
+  {
+    // Flips per process every 5 s: the real frame rate of each one.
+    static std::map<std::uint32_t, int> counts;
+    static auto last = std::chrono::steady_clock::now();
+    ++counts[pid];
+    auto now = std::chrono::steady_clock::now();
+    if (now - last >= std::chrono::seconds(5)) {
+      for (auto [p, n] : counts) {
+        std::println(stderr, "fps of pid {}: {:.1f}", p, n / 5.0);
+      }
+      counts.clear();
+      last = now;
+    }
+  }
 
   // Several system processes flip to the same host window (e.g.
   // SceSysAvControl keeps presenting black frames while GnmCompositor shows
@@ -1032,9 +1306,11 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
 
   if (!isImageAcquired) {
     while (true) {
+      auto acquireStart = std::chrono::steady_clock::now();
       auto acquireNextImageResult = vkAcquireNextImageKHR(
           vk::context->device, vk::context->swapchain, UINT64_MAX,
           vk::context->presentCompleteSemaphore, VK_NULL_HANDLE, &imageIndex);
+      gAcquireMs += msSince(acquireStart);
       if (acquireNextImageResult == VK_ERROR_OUT_OF_DATE_KHR) {
         recreateSwapchain();
         continue;
@@ -1054,10 +1330,14 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
   {
     // Debug aid: show that frames reach the host window at all.
     static std::uint64_t flipCalls = 0;
+    static auto start = std::chrono::steady_clock::now();
     ++flipCalls;
-    if (flipCalls <= 5 || flipCalls % 300 == 0) {
-      std::println(stderr, "flip #{}: pid {} buffer {} presented {}", flipCalls,
-                   pid, bufferIndex, flipComplete);
+    if (flipCalls <= 5 || flipCalls % 60 == 0) {
+      std::println(stderr, "flip #{}: pid {} buffer {} presented {} at {}s",
+                   flipCalls, pid, bufferIndex, flipComplete,
+                   std::chrono::duration_cast<std::chrono::seconds>(
+                       std::chrono::steady_clock::now() - start)
+                       .count());
     }
   }
 
@@ -1089,8 +1369,10 @@ void Device::flip(std::uint32_t pid, int bufferIndex, std::uint64_t arg) {
   VkResult vkQueuePresentResult;
   {
     std::lock_guard queueLock(getQueueSubmitMutex());
+    auto presentStart = std::chrono::steady_clock::now();
     vkQueuePresentResult =
         vkQueuePresentKHR(vk::context->presentQueue, &presentInfo);
+    gPresentMs += msSince(presentStart);
   }
 
   if (vkQueuePresentResult == VK_ERROR_OUT_OF_DATE_KHR ||

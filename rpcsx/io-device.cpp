@@ -2,6 +2,7 @@
 #include "orbis/KernelAllocator.hpp"
 #include "orbis/SocketAddress.hpp"
 #include "orbis/file.hpp"
+#include "orbis/netevent.hpp"
 #include "orbis/stat.hpp"
 #include "orbis/thread/Process.hpp"
 #include "orbis/thread/Thread.hpp"
@@ -23,6 +24,7 @@
 #include <rx/mem.hpp>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -511,9 +513,97 @@ static orbis::ErrorCode host_truncate(orbis::File *file, std::uint64_t len,
   return {};
 }
 
+// Networking is not emulated: report a wired interface that is up but has
+// no link (cable unplugged), consistently, instead of leaving the guest's
+// output buffers untouched (ShellCore's SceNetCtl then read stack garbage as
+// the link state). RPCSX_NET_LINK=up reports a link instead.
+static bool netLinkUp() {
+  static const bool up = [] {
+    auto value = std::getenv("RPCSX_NET_LINK");
+    return value != nullptr && std::string_view(value) == "up";
+  }();
+  return up;
+}
+
 static orbis::ErrorCode socket_ioctl(orbis::File *file, std::uint64_t request,
                                      void *argp, orbis::Thread *thread) {
   auto soc = static_cast<SocketFile *>(file);
+
+  switch (request) {
+  case 0xc0206911: { // SIOCGIFFLAGS
+    constexpr std::uint16_t kIffUp = 0x1, kIffBroadcast = 0x2,
+                            kIffRunning = 0x40, kIffMulticast = 0x8000;
+    std::uint16_t flags = kIffUp | kIffBroadcast | kIffMulticast;
+    if (netLinkUp()) {
+      flags |= kIffRunning;
+    }
+    return orbis::uwrite(
+        orbis::ptr<std::uint16_t>(static_cast<std::byte *>(argp) + 16), flags);
+  }
+
+  case 0x80206910: { // SIOCSIFFLAGS
+    // The kernel confirms every interface up/down with a network event;
+    // SceNetCtl waits for it after sceNetConfigUp/DownInterface and never
+    // got past its boot-time interface reset without it. With no cable, an
+    // interface coming up also reports the link as down.
+    constexpr std::uint16_t kIffUp = 0x1;
+    std::uint16_t flags = 0;
+    ORBIS_RET_ON_ERROR(orbis::uread(
+        flags,
+        orbis::ptr<std::uint16_t>(static_cast<std::byte *>(argp) + 16)));
+    std::uint64_t events = (flags & kIffUp) ? orbis::kNetEventInterfaceUp
+                                            : orbis::kNetEventInterfaceDown;
+    if (flags & kIffUp) {
+      events |= orbis::kNetEventEtherLinkChange;
+    }
+    ORBIS_LOG_WARNING("socket ioctl: SIOCSIFFLAGS", soc->name, flags, events);
+    orbis::netQueueEvent(int(thread->tproc->pid), events,
+                         orbis::kNetEth0Index);
+    return {};
+  }
+
+  case 0x40049303: { // pid of the process at the other end
+    // SceVencProxy connects to its own socket and aborts unless it reads
+    // back its own pid.
+    std::int32_t pid = -1;
+    if (soc->hostFd >= 0) {
+      auto hostPid = rpcsx::host::getSocketPeerProcessId(soc->hostFd);
+      if (auto process = hostPid < 0 ? nullptr
+                                     : orbis::findProcessByHostId(hostPid)) {
+        pid = process->pid;
+      }
+    }
+    if (pid < 0) {
+      return orbis::ErrorCode::NOTCONN;
+    }
+    return orbis::uwrite(orbis::ptr<std::int32_t>(argp), pid);
+  }
+
+  case 0xc028697b:
+  case 0x8028697b: { // Sony interface control: {ifname[16], cmd, len, buf}
+    struct IfControl {
+      char name[16];
+      std::uint64_t cmd;
+      std::uint64_t len;
+      orbis::ptr<void> buf;
+    };
+    IfControl control;
+    ORBIS_RET_ON_ERROR(
+        orbis::uread(control, orbis::ptr<IfControl>(argp)));
+
+    if (control.cmd == 0x40200001 && control.len >= 4) {
+      // sceNetConfigEtherGetLinkMode: bit 0 = link up.
+      std::uint32_t mode = netLinkUp() ? 1 : 0;
+      ORBIS_LOG_WARNING("socket ioctl: ether link mode", control.name, mode);
+      return orbis::uwrite(orbis::ptr<std::uint32_t>(control.buf), mode);
+    }
+
+    ORBIS_LOG_ERROR("Unhandled socket interface control", control.name,
+                    control.cmd, control.len, soc->name);
+    return {};
+  }
+  }
+
   ORBIS_LOG_FATAL("Unhandled socket ioctl", request, soc->name);
   return {};
 }
@@ -700,7 +790,20 @@ orbis::ErrorCode socket_recvfrom(orbis::File *file, void *buf,
   auto socket = static_cast<SocketFile *>(file);
 
   if (socket->hostFd < 0) {
-    return orbis::ErrorCode::CONNREFUSED;
+    // Network sockets have no host backing yet, so nothing ever arrives.
+    // Answering at once made polling loops (e.g. ShellCore's device
+    // discovery) spin at 100% CPU; behave like a receive timeout instead.
+    constexpr orbis::sint kMsgDontWait = 0x80;
+    static const bool legacySocket =
+        std::getenv("RPCSX_LEGACY_SOCKET") != nullptr;
+    if (legacySocket) {
+      return orbis::ErrorCode::CONNREFUSED;
+    }
+    if (!file->noBlock() && (flags & kMsgDontWait) == 0) {
+      orbis::scoped_unblock unblock;
+      std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    return orbis::ErrorCode::AGAIN;
   }
 
   if (socket->dom == 1 && socket->type == 1 && socket->prot == 0) {
@@ -722,6 +825,20 @@ orbis::ErrorCode socket_recvfrom(orbis::File *file, void *buf,
   return orbis::ErrorCode::NOTSUP;
 }
 
+// select() readiness of a socket with a host descriptor; `events` is
+// FreeBSD's POLLIN (1) / POLLOUT (4).
+static orbis::ErrorCode socket_poll(orbis::File *file, std::uint32_t events,
+                                    orbis::Thread *) {
+  if (file->hostFd < 0) {
+    return orbis::ErrorCode::AGAIN;
+  }
+  if (((events & 1) && rpcsx::host::isReadReady(file->hostFd)) ||
+      ((events & 4) && rpcsx::host::isWriteReady(file->hostFd))) {
+    return {};
+  }
+  return orbis::ErrorCode::AGAIN;
+}
+
 static const orbis::FileOps hostOps = {
     .read = host_read,
     .write = host_write,
@@ -734,6 +851,7 @@ static const orbis::FileOps socketOps = {
     .ioctl = socket_ioctl,
     .read = socket_read,
     .write = socket_write,
+    .poll = socket_poll,
     .bind = socket_bind,
     .listen = socket_listen,
     .accept = socket_accept,
@@ -857,7 +975,7 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
   }
 
   if (flags != 0) {
-    ORBIS_LOG_ERROR("host_open: ***ERROR*** Unhandled open flags", flags);
+    ORBIS_LOG_NOTICE("host_open: unhandled open flags", flags);
   }
 
   auto openPath = std::filesystem::path(realPath);
@@ -881,8 +999,26 @@ orbis::ErrorCode HostFsDevice::open(rx::Ref<orbis::File> *file,
       }
     }
   }
+  if (hostFd < 0 && std::string_view(path).starts_with("system/common/font") &&
+      (std::string_view(path).ends_with(".otf") ||
+       std::string_view(path).ends_with(".ttf"))) {
+    // Firmware dumps often lack some language fonts (the Korean
+    // SCEPS4Yoongd-*), and ShellUI crashes when one is missing: use the base
+    // font, which draws Latin text.
+    auto fallback = hostPath + "/system/common/font/SST-Roman.otf";
+    hostFd = rpcsx::host::openFile(fallback.c_str(), realFlags, 0777);
+    if (hostFd >= 0) {
+      ORBIS_LOG_WARNING("missing font, using SST-Roman.otf", path);
+      openPath = fallback;
+    }
+  }
   if (hostFd < 0) {
-    ORBIS_LOG_ERROR("host_open failed", path, realPath.c_str(), error);
+    // A missing file is a normal answer (SQLite looks for journals often).
+    if (error == orbis::ErrorCode::NOENT) {
+      ORBIS_LOG_NOTICE("host_open failed", path, realPath.c_str(), error);
+    } else {
+      ORBIS_LOG_ERROR("host_open failed", path, realPath.c_str(), error);
+    }
     return error;
   }
 

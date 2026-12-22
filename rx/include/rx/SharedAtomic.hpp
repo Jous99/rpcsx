@@ -14,6 +14,9 @@ static constexpr auto kRelaxSpinCount = 12;
 static constexpr auto kSpinCount = 16;
 
 inline thread_local bool (*g_scopedUnblock)(bool) = nullptr;
+// Where this thread publishes the address it waits on, so that an interrupter
+// can wake it (Windows: WakeByAddressAll). Set by the host per thread.
+inline thread_local std::atomic<const void *> *g_waitAddressSlot = nullptr;
 
 // Marks [begin, end) as memory shared with other host processes. On Windows,
 // where waits on an address only see wakes of the same process, waits on

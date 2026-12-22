@@ -1,3 +1,18 @@
+#include <string>
+#include <cstring>
+#include <array>
+#include "orbis/file.hpp"
+#include "orbis/note.hpp"
+#include <string_view>
+#include <chrono>
+#include "orbis/netevent.hpp"
+#include <map>
+#include <atomic>
+#include <set>
+#include <optional>
+#include <mutex>
+#include <cstdio>
+#include <cstdlib>
 #include "sys/sys_sce.hpp"
 #include "KernelContext.hpp"
 #include "error.hpp"
@@ -7,6 +22,7 @@
 #include "module/ModuleInfoEx.hpp"
 #include "orbis/time.hpp"
 #include "osem.hpp"
+#include "rpcsx/host/Thread.hpp"
 #include "rpcsx/host/Time.hpp"
 #include "sys/sysproto.hpp"
 #include "thread/Process.hpp"
@@ -28,8 +44,124 @@ struct orbis::AppMountInfo {
 
 static_assert(sizeof(orbis::AppMountInfo) == 120);
 
+namespace {
+struct NetEventState {
+  std::mutex mutex;
+  struct Socket {
+    std::uint64_t pending = 0;
+    std::chrono::steady_clock::time_point lastLinkReport{};
+    // Emitter of the event socket file, so kevent sees it readable while
+    // events are pending (libSceNet's WaitCB blocks on that, and SceNetCtl
+    // handles requests such as "connect" only between waits).
+    rx::Ref<orbis::EventEmitter> emitter;
+    int ifindex = -1; // interface it was registered for (-1: all)
+  };
+  // (pid, event socket) -> state
+  std::map<std::pair<int, std::uint32_t>, Socket> sockets;
+};
+
+// While there is no link, remind event sockets of it periodically: SceNetCtl
+// only turns "link down" into a "cable unplugged" error while it is
+// connecting, which starts long after the interface was brought up.
+bool netLinkDown() {
+  static const bool down = [] {
+    auto value = std::getenv("RPCSX_NET_LINK");
+    return value == nullptr || std::string_view(value) != "up";
+  }();
+  return down;
+}
+
+NetEventState &netEvents() {
+  static NetEventState state;
+  return state;
+}
+} // namespace
+
+void orbis::netQueueEvent(int pid, std::uint64_t mask, int ifindex) {
+  auto &state = netEvents();
+  std::lock_guard lock(state.mutex);
+  for (auto &[key, pending] : state.sockets) {
+    if (key.first == pid && (ifindex < 0 || pending.ifindex == ifindex)) {
+      pending.pending |= mask;
+      if (pending.emitter) {
+        pending.emitter->emit(kEvFiltRead);
+      }
+    }
+  }
+}
+
 orbis::SysResult orbis::sys_netcontrol(Thread *thread, sint fd, uint op,
                                        ptr<void> buf, uint nbuf) {
+  ORBIS_LOG_TODO(__FUNCTION__, fd, op, buf, nbuf);
+
+  // Networking is not emulated beyond the events SceNetCtl needs to reach a
+  // conclusion (see netevent.hpp). RPCSX_NETCONTROL_FAIL=1 reports the
+  // network device as absent instead.
+  static const bool fail = [] {
+    auto value = std::getenv("RPCSX_NETCONTROL_FAIL");
+    return value != nullptr && value[0] == '1';
+  }();
+  if (fail) {
+    return ErrorCode::NODEV;
+  }
+
+  auto &state = netEvents();
+  int pid = int(thread->tproc->pid);
+
+  // Event callbacks (libSceNet sceNetEventCallback*):
+  //   0x20000003 {u32 eventSocket, u32} registers an event socket,
+  //   0x10000002 {u64 eventSocket, u64, u64 eventMask (out), u32 data (out)}
+  //              fetches pending events, 0x20000005 acknowledges them.
+  if (op == 0x20000003 && buf != nullptr && nbuf >= 4) {
+    std::uint32_t eventSocket = 0;
+    ORBIS_RET_ON_ERROR(uread(eventSocket, ptr<std::uint32_t>(buf)));
+    NetEventState::Socket socket;
+    socket.ifindex = fd;
+    if (auto file = thread->tproc->fileDescriptors.get(eventSocket)) {
+      if (file->event == nullptr) {
+        file->event = knew<EventEmitter>();
+      }
+      file->readTriggeredOnSubscribe = false;
+      socket.emitter = file->event;
+    }
+    std::lock_guard lock(state.mutex);
+    state.sockets.insert_or_assign(std::pair{pid, eventSocket},
+                                   std::move(socket));
+    return {};
+  }
+
+  if (op == 0x10000002 && buf != nullptr && nbuf >= 0x1c) {
+    std::uint64_t eventSocket = 0;
+    ORBIS_RET_ON_ERROR(uread(eventSocket, ptr<std::uint64_t>(buf)));
+    std::uint64_t mask = 0;
+    {
+      std::lock_guard lock(state.mutex);
+      auto it = state.sockets.find({pid, std::uint32_t(eventSocket)});
+      if (it != state.sockets.end()) {
+        mask = std::exchange(it->second.pending, 0);
+        auto now = std::chrono::steady_clock::now();
+        if (netLinkDown() && it->second.ifindex == kNetEth0Index &&
+            now - it->second.lastLinkReport >= std::chrono::seconds(1)) {
+          it->second.lastLinkReport = now;
+          // Report it on the next fetch and make the socket readable so a
+          // blocked WaitCB returns.
+          it->second.pending |= kNetEventEtherLinkChange;
+          if (it->second.emitter) {
+            it->second.emitter->emit(kEvFiltRead);
+          }
+        }
+      }
+    }
+    if (mask != 0) {
+      ORBIS_LOG_TODO("netcontrol: delivering network event", eventSocket,
+                     mask);
+      auto bytes = static_cast<std::byte *>(buf);
+      ORBIS_RET_ON_ERROR(uwrite(ptr<std::uint64_t>(bytes + 0x10), mask));
+      ORBIS_RET_ON_ERROR(uwrite(ptr<std::uint32_t>(bytes + 0x18), 0u));
+    }
+    return {};
+  }
+
   return {};
 }
 orbis::SysResult orbis::sys_netabort(Thread *thread /* TODO */) {
@@ -65,7 +197,39 @@ orbis::SysResult orbis::sys_socketclose(Thread *thread, sint fd) {
 
   return ErrorCode::BADF;
 }
-orbis::SysResult orbis::sys_netgetiflist(Thread *thread /* TODO */) {
+orbis::SysResult orbis::sys_netgetiflist(Thread *thread, ptr<void> buf,
+                                         uint32_t count) {
+  // Interface list read by libSceNet (0x1e0-byte entries: name at +0x00,
+  // kernel interface index at +0x20). It returned no interfaces, so SceNetCtl
+  // never registered its eth0/wlan0 event callbacks and never checked the
+  // cable. Report loopback and one wired interface (no Wi-Fi).
+  struct Interface {
+    const char *name;
+    std::uint32_t index;
+  };
+  static constexpr Interface kInterfaces[] = {{"lo0", 1}, {"eth0", 2}};
+  constexpr std::size_t kEntrySize = 0x1e0;
+
+  std::uint32_t written = 0;
+  if (buf != nullptr) {
+    for (auto &iface : kInterfaces) {
+      if (written >= count) {
+        break;
+      }
+      std::array<std::byte, kEntrySize> entry{};
+      std::memcpy(entry.data(), iface.name, std::strlen(iface.name));
+      std::memcpy(entry.data() + 0x20, &iface.index, sizeof(iface.index));
+      ORBIS_RET_ON_ERROR(uwriteRaw(
+          ptr<std::byte>(static_cast<std::byte *>(buf) + written * kEntrySize),
+          entry.data(), entry.size()));
+      ++written;
+    }
+  } else {
+    written = std::size(kInterfaces);
+  }
+
+  ORBIS_LOG_NOTICE(__FUNCTION__, buf, count, written);
+  thread->retval[0] = written;
   return {};
 }
 
@@ -88,6 +252,21 @@ orbis::SysResult orbis::sys_regmgr_call(Thread *thread, uint32_t op,
 
     ORBIS_LOG_ERROR(__FUNCTION__, op, id, *(std::uint32_t *)value);
     g_context->regMgrInt[id] = *(std::uint32_t *)value;
+
+    if (g_context->regMgrSavePath[0] != '\0') {
+      // Write a new file and swap it in: a crash mid-write keeps the old one.
+      std::string path = g_context->regMgrSavePath;
+      std::string tmpPath = path + ".tmp";
+      if (auto f = std::fopen(tmpPath.c_str(), "wb")) {
+        for (auto [key, val] : g_context->regMgrInt) {
+          std::uint32_t pair[2] = {key, val};
+          std::fwrite(pair, sizeof(pair), 1, f);
+        }
+        std::fclose(f);
+        std::remove(path.c_str());
+        std::rename(tmpPath.c_str(), path.c_str());
+      }
+    }
     return {};
   }
   if (op == 2) {
@@ -236,9 +415,13 @@ orbis::SysResult orbis::sys_evf_create(Thread *thread, ptr<const char[32]> name,
         thread->tproc->context->createEventFlag(_name, attrs, initPattern);
 
     eventFlag = insertedEvf;
+    if (inserted) {
+      eventFlag->ownerPid = thread->tproc->pid;
+    }
   } else {
     eventFlag = knew<EventFlag>(attrs, initPattern);
     std::strncpy(eventFlag->name, _name, 32);
+    eventFlag->ownerPid = thread->tproc->pid;
   }
 
   auto fd = thread->tproc->evfMap.insert(eventFlag);
@@ -253,6 +436,11 @@ orbis::SysResult orbis::sys_evf_delete(Thread *thread, sint id) {
     return ErrorCode::NOENT;
   }
 
+  // Wake the waiters, also those of other processes that opened it by name
+  // (ShellUI's audio thread waits on audiod's mix flag of a closed port).
+  if (evf->ownerPid == thread->tproc->pid) {
+    evf->destroy();
+  }
   thread->tproc->evfMap.destroy(id);
   return {};
 }
@@ -1461,6 +1649,9 @@ orbis::SysResult orbis::sys_ipmimgr_call(Thread *thread, uint op, uint kid,
     return sysIpmiClientConnect(thread, result, kid, params, paramsSz);
   case 0x463:
     return sysIpmiSessionGetClientAppId(thread, result, kid, params, paramsSz);
+  case 0x464:
+    return sysIpmiSessionGetClientProcType(thread, result, kid, params,
+                                           paramsSz);
   case 0x468:
     return sysIpmiSessionGetUserData(thread, result, kid, params, paramsSz);
   case 0x46a:
@@ -1549,7 +1740,9 @@ orbis::SysResult orbis::sys_thr_suspend_ucontext(Thread *thread, lwpid_t tid) {
 
   while ((prevValue & kThreadSuspendFlag) == 0) {
     t->suspend();
-    t->suspendFlags.wait(prevValue);
+    // Ask again every 10 ms: a suspend request that found the thread in host
+    // code can be queued or dropped, and Mono's GC then waited forever.
+    t->suspendFlags.wait(prevValue, std::chrono::milliseconds(10));
     prevValue = t->suspendFlags.load(std::memory_order::relaxed);
   }
 
@@ -1724,8 +1917,22 @@ orbis::SysResult
 orbis::sys_prepare_to_resume_process(Thread *thread /* TODO */) {
   return ErrorCode::NOSYS;
 }
-orbis::SysResult orbis::sys_process_terminate(Thread *thread /* TODO */) {
-  return ErrorCode::NOSYS;
+// SceSysCore ends apps and daemons with it (Kill process): NOSYS made it
+// fail, and ShellUI then showed CE-33021-9 and rebooted.
+orbis::SysResult orbis::sys_process_terminate(Thread *thread, sint pid) {
+  ORBIS_LOG_WARNING(__FUNCTION__, pid);
+  auto process = findProcessById(pid);
+  if (process == nullptr || process->exitStatus.has_value()) {
+    return ErrorCode::SRCH;
+  }
+
+  constexpr sint kSigKill = 9;
+  if (!rpcsx::host::terminateProcess(process->hostPid)) {
+    return ErrorCode::SRCH;
+  }
+  process->exitStatus = kSigKill;
+  process->event.emit(kEvFiltProc, kNoteExit, kSigKill);
+  return {};
 }
 orbis::SysResult orbis::sys_blockpool_open(Thread *thread) {
   if (auto blockpool_open = thread->tproc->ops->blockpool_open) {

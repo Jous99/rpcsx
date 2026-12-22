@@ -8,6 +8,7 @@
 #include "shader/Evaluator.hpp"
 #include "shader/GcnConverter.hpp"
 #include <algorithm>
+#include <functional>
 #include <map>
 #include <memory>
 #include <rx/ConcurrentBitPool.hpp>
@@ -384,7 +385,7 @@ public:
 
     Buffer getMemoryTable() {
       if (mAcquiredMemoryTable + 1 == 0) {
-        mAcquiredMemoryTable = mParent->mMemoryTablePool.acquire();
+        mAcquiredMemoryTable = mParent->acquireFromPool(mParent->mMemoryTablePool);
       }
 
       auto &buffer = mParent->mMemoryTableBuffer;
@@ -402,7 +403,7 @@ public:
 
     Buffer getImageMemoryTable() {
       if (mAcquiredImageMemoryTable + 1 == 0) {
-        mAcquiredImageMemoryTable = mParent->mMemoryTablePool.acquire();
+        mAcquiredImageMemoryTable = mParent->acquireFromPool(mParent->mMemoryTablePool);
       }
 
       auto &buffer = mParent->mMemoryTableBuffer;
@@ -435,7 +436,7 @@ public:
     std::array<VkDescriptorSet, kGraphicsStages.size()> getDescriptorSets() {
       if (mAcquiredGraphicsDescriptorSet + 1 == 0) {
         mAcquiredGraphicsDescriptorSet =
-            mParent->mGraphicsDescriptorSetPool.acquire();
+            mParent->acquireFromPool(mParent->mGraphicsDescriptorSetPool);
       }
 
       return mParent->mGraphicsDescriptorSets[mAcquiredGraphicsDescriptorSet];
@@ -482,7 +483,7 @@ public:
     VkDescriptorSet getDescriptorSet() {
       if (mAcquiredComputeDescriptorSet + 1 == 0) {
         mAcquiredComputeDescriptorSet =
-            mParent->mComputeDescriptorSetPool.acquire();
+            mParent->acquireFromPool(mParent->mComputeDescriptorSetPool);
       }
 
       return mParent->mComputeDescriptorSets[mAcquiredComputeDescriptorSet];
@@ -510,7 +511,7 @@ private:
         std::memory_order::release, std::memory_order::relaxed)) {
     }
 
-    auto storageIndex = mTagStoragePool.acquire();
+    auto storageIndex = acquireFromPool(mTagStoragePool);
 
     // std::println("acquire tag storage {}", storageIndex);
     result.mStorage = mTagStorages + storageIndex;
@@ -574,6 +575,41 @@ public:
 
   void trackWrite(rx::AddressRange range, TagId tagId, bool lockMemory);
 
+  // Write-backs of image buffers are submitted without waiting; the guest can
+  // only observe them after an EOP / RELEASE_MEM, so the GPU thread waits for
+  // them there (once per signal instead of once per tag release).
+  void deferFlushWait(Scheduler &scheduler,
+                      std::vector<std::shared_ptr<Entry>> resources);
+  // flushDirty: also write back image buffers queued by markImageBufferDirty.
+  // Only safe where no tag holds acquired entries (EOP / RELEASE_MEM).
+  void waitDeferredFlushes(bool flushDirty = true);
+  void markImageBufferDirty(Scheduler &scheduler, std::shared_ptr<Entry> entry);
+  // Writes back queued image buffers overlapping `range` through `tag`;
+  // returns whether anything was recorded (caller submits and waits).
+  bool flushDirtyImageBuffers(Tag &tag, rx::AddressRange range);
+  static bool batchWriteback();
+
+  // Runs `fn` once the GPU has finished the work submitted so far on
+  // `scheduler` (at the next EOP / RELEASE_MEM, or as soon as enough releases
+  // are pending so the fixed resource pools can't run dry). Used to recycle
+  // per-draw descriptor sets, memory tables and tag storage without waiting
+  // for the GPU after every draw.
+  void deferUntilGpuDone(Scheduler &scheduler, std::function<void()> fn);
+  static bool asyncDraws();
+
+  // Pooled per-draw resources are returned once the GPU is done with them
+  // (deferUntilGpuDone). When a pool runs dry, wait for the GPU and recycle
+  // them now instead of spinning forever in ConcurrentBitPool::acquire.
+  template <typename Pool>
+  decltype(std::declval<Pool &>().acquire()) acquireFromPool(Pool &pool) {
+    decltype(pool.acquire()) index{};
+    while (!pool.tryAcquire(index)) {
+      waitDeferredFlushes(false);
+    }
+    return index;
+  }
+  static bool syncFlushesAtEop();
+
   [[nodiscard]] bool isInSync(rx::AddressRange range, TagId expTagId) {
     auto syncIt = mSyncTable.queryArea(range.beginAddress());
     return syncIt != mSyncTable.end() && syncIt.range().contains(range) &&
@@ -619,6 +655,13 @@ private:
 
   std::shared_ptr<Entry> mFrameBuffers[10];
   std::mutex mResourcesMtx;
+
+  std::mutex mDeferredFlushMtx;
+  std::vector<Scheduler *> mDeferredFlushSchedulers;
+  std::vector<std::shared_ptr<Entry>> mDeferredFlushResources;
+  std::vector<std::function<void()>> mDeferredReleases;
+  std::vector<std::pair<Scheduler *, std::shared_ptr<Entry>>>
+      mDirtyImageBuffers;
 
   rx::MemoryTableWithPayload<std::shared_ptr<Entry>>
       mTables[static_cast<std::size_t>(EntryType::Count)];

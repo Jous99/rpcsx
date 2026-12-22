@@ -655,7 +655,7 @@ SysResult sys_netgetsockinfo(Thread *thread /* TODO */);
 SysResult sys_socketex(Thread *thread, ptr<const char> name, sint domain,
                        sint type, sint protocol);
 SysResult sys_socketclose(Thread *thread, sint fd);
-SysResult sys_netgetiflist(Thread *thread /* TODO */);
+SysResult sys_netgetiflist(Thread *thread, ptr<void> buf, uint32_t count);
 SysResult sys_kqueueex(Thread *thread, ptr<char> name, sint flags);
 SysResult sys_mtypeprotect(Thread *thread /* TODO */);
 SysResult sys_regmgr_call(Thread *thread, uint32_t op, uint32_t id,
@@ -819,7 +819,7 @@ SysResult sys_dynlib_get_obj_member(Thread *thread, SceKernelModule handle,
                                     uint64_t index, ptr<ptr<void>> addrp);
 SysResult sys_budget_get_ptype_of_budget(Thread *thread, sint budgetId);
 SysResult sys_prepare_to_resume_process(Thread *thread /* TODO */);
-SysResult sys_process_terminate(Thread *thread /* TODO */);
+SysResult sys_process_terminate(Thread *thread, sint pid);
 SysResult sys_blockpool_open(Thread *thread);
 SysResult sys_blockpool_map(Thread *thread, caddr_t addr, size_t len, sint prot,
                             sint flags);

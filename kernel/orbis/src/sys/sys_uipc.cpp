@@ -111,6 +111,21 @@ orbis::SysResult orbis::sys_socketpair(Thread *thread, sint domain, sint type,
 orbis::SysResult orbis::sys_sendto(Thread *thread, sint s, caddr_t buf,
                                    size_t len, sint flags, caddr_t to,
                                    sint tolen) {
+  auto file = thread->tproc->fileDescriptors.get(s);
+  if (file == nullptr) {
+    return ErrorCode::BADF;
+  }
+
+  if (auto sendto = file->ops->sendto) {
+    return sendto(file.get(), buf, len, flags, to, tolen, thread);
+  }
+
+  // A connected socket (SceSysCore's socket pairs to its daemons) sends as
+  // write() does. Reporting nothing sent made SceSysCore give up on them.
+  if (to == nullptr && file->ops->write != nullptr) {
+    return sys_write(thread, s, buf, len);
+  }
+
   return {};
 }
 orbis::SysResult orbis::sys_sendmsg(Thread *thread, sint s,

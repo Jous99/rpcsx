@@ -533,7 +533,8 @@ static orbis::ErrorCode dce_ioctl(orbis::File *file, std::uint64_t request,
   if (request == 0xc0308207) { // SCE_SYS_DCE_IOCTL_REGISTER_BUFFER_ATTRIBUTE
     auto args = reinterpret_cast<RegisterBufferAttributeArgs *>(argp);
 
-    ORBIS_LOG_ERROR("dce: RegisterBufferAttributes", args->canary, args->attrid,
+    ORBIS_LOG_ERROR("dce: RegisterBufferAttributes", args->canary,
+                    static_cast<int>(args->attrid),
                     args->submit, args->unk3, args->pixelFormat,
                     args->tilingMode, args->pitch, args->width, args->height,
                     args->unk4_zero, args->unk5_zero, args->options,
@@ -647,19 +648,29 @@ static bool createGpu() {
     }
 
     rx::createGpuDevice();
-
-#ifdef _WIN32
-    // TODO(windows-port): the GPU process (milestone 3 of the Windows port,
-    // see README.md). Until then guest processes go on without video out.
-    if (orbis::g_context->gpuDevice == nullptr) {
-      return false;
-    }
-#endif
   }
 
+#ifdef _WIN32
+  // The GPU process (`rpcsx.exe --gpu`) sets gpuDevice once its window and
+  // Vulkan device are up. Without one (no Vulkan driver, ...) the guest goes
+  // on without video output.
+  for (int i = 0; i < 600; ++i) {
+    {
+      std::lock_guard lock(orbis::g_context->gpuDeviceMtx);
+      if (orbis::g_context->gpuDevice != nullptr) {
+        return true;
+      }
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  }
+  std::fprintf(stderr, "rpcsx: no GPU process, video output is disabled "
+                       "(see log-gpu.txt)\n");
+  return false;
+#else
   while (orbis::g_context->gpuDevice == nullptr) {
   }
   return true;
+#endif
 }
 
 orbis::ErrorCode DceDevice::open(rx::Ref<orbis::File> *file, const char *path,

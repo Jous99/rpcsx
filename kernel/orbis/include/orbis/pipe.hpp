@@ -9,6 +9,9 @@
 
 namespace orbis {
 struct Pipe : File {
+  // Guards `data` and pairs with `cv`. Always taken last (after any File::mtx),
+  // so a writer can lock the reader's end without lock-order cycles.
+  rx::shared_mutex dataMtx;
   rx::shared_cv cv;
   kvector<std::byte> data;
   rx::Ref<Pipe> other;

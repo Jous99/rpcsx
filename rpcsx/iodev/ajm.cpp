@@ -1,4 +1,6 @@
 #include "ajm.hpp"
+#include "orbis/thread/Process.hpp"
+#include <cstdlib>
 #include "io-device.hpp"
 #include "orbis-config.hpp"
 #include "orbis/IoDevice.hpp"
@@ -27,7 +29,7 @@ extern "C" {
 
 struct AjmFile : orbis::File {};
 
-enum {
+enum : std::uint32_t {
   AJM_RESULT_INVALID_DATA = 0x2,
   AJM_RESULT_INVALID_PARAMETER = 0x4,
   AJM_RESULT_PARTIAL_INPUT = 0x8,
@@ -41,7 +43,7 @@ enum {
   AJM_RESULT_CODEC_ERROR = 0x40000000,
 };
 
-enum {
+enum : std::uint32_t {
   AJM_IOCTL_FINALIZE = 0xc0288900,
   AJM_IOCTL_MODULE_REGISTER = 0xc0288903,
   AJM_IOCTL_MODULE_UNREGISTER = 0xc0288904,
@@ -176,9 +178,21 @@ struct AjmIoctlInstanceCreate {
   orbis::uint32_t unk[4];
 };
 static orbis::ErrorCode
-ajm_ioctl_instance_create(orbis::Thread *, AjmDevice *device,
+ajm_ioctl_instance_create(orbis::Thread *thread, AjmDevice *device,
                           AjmIoctlInstanceCreate &args) {
   ORBIS_LOG_WARNING(__FUNCTION__, args.flags, args.codec);
+  // Workaround: once ShellUI (always pid 60001) starts its background music
+  // stream, the menu often freezes for good after the user is picked. Without
+  // a decoder ShellUI plays no music and the menu starts every time.
+  // shortcut: drops ShellUI's AT9 sounds; remove once the libScePsm stream
+  // starvation is fixed. RPCSX_SHELL_MUSIC=1 turns the music back on.
+  static const bool shellMusic = [] {
+    auto value = std::getenv("RPCSX_SHELL_MUSIC");
+    return value != nullptr && value[0] == '1';
+  }();
+  if (!shellMusic && thread->tproc->pid == 60001) {
+    return orbis::ErrorCode::NOMEM;
+  }
   std::lock_guard lock(device->mtx);
 
   auto codecId = AJMCodecs(args.codec);
@@ -581,13 +595,41 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
           pkt->size = inputFrameSize;
 
           if (instance.codec == AJM_CODEC_At9) {
+            // Before decoding: a frame decoded but not output advanced the
+            // decoder, then the guest gave it again and it failed.
+            if (outputBufferSize > runJob.totalOutputSize - outputWritten) {
+              result->result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+              break;
+            }
+
             orbis::int32_t bytesUsed = 0;
             instance.outputBuffer.resize(outputBufferSize);
-            int err =
-                Atrac9Decode(instance.at9.handle,
-                             instance.inputBuffer.data() + totalDecodedBytes,
-                             instance.outputBuffer.data(),
-                             instance.at9.outputFormat, &bytesUsed);
+            auto decode = [&] {
+              return Atrac9Decode(
+                  instance.at9.handle,
+                  instance.inputBuffer.data() + totalDecodedBytes,
+                  instance.outputBuffer.data(), instance.at9.outputFormat,
+                  &bytesUsed);
+            };
+            int err = decode();
+            if (err != ERR_SUCCESS && instance.at9.superFrameDataIdx != 0) {
+              // The guest moved on to the next superframe before the decoder
+              // saw all frames of this one (ShellUI's background music):
+              // restart the decoder there instead of failing the job, which
+              // ShellUI does not survive.
+              static bool reported = false;
+              if (!std::exchange(reported, true)) {
+                ORBIS_LOG_WARNING("AT9: the guest started a new superframe", err,
+                                  instance.at9.superFrameDataIdx);
+              }
+              // Only the frame position: a full reset per job (resetAt9)
+              // rebuilds the decoder tables and took a whole CPU core.
+              static_cast<Atrac9Handle *>(instance.at9.handle)
+                  ->frame.IndexInSuperframe = 0;
+              instance.at9.superFrameDataIdx = 0;
+              instance.at9.superFrameDataLeft = instance.at9.superFrameSize;
+              err = decode();
+            }
             if (err != ERR_SUCCESS) {
               rx::hexdump(
                   std::span(instance.inputBuffer).subspan(totalDecodedBytes));
@@ -715,7 +757,8 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
                 instance.outputBuffer.data());
             int nb_samples = swr_convert(
                 instance.resampler, &outputBuffer, frame->nb_samples,
-                frame->extended_data, frame->nb_samples);
+                const_cast<const std::uint8_t **>(frame->extended_data),
+                frame->nb_samples);
             if (nb_samples != frame->nb_samples) {
               ORBIS_LOG_FATAL("Error while converting");
               std::abort();
@@ -773,7 +816,24 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
         format->channels = AJMChannels(instance.lastDecode.channels);
         format->sampleRate = instance.lastDecode.sampleRate;
         format->sampleFormat = instance.outputFormat;
-        // TODO: channel mask and bitrate
+        // Left unset, these held stale sideband bytes.
+        switch (static_cast<int>(format->channels)) {
+        case 1: format->unk0 = 0x4; break;   // mono
+        case 2: format->unk0 = 0x3; break;   // stereo
+        case 4: format->unk0 = 0x33; break;  // quad
+        case 6: format->unk0 = 0x60f; break; // 5.1
+        case 8: format->unk0 = 0x63f; break; // 7.1
+        default: format->unk0 = 0; break;
+        }
+        format->bitrate = 0;
+        if (instance.codec == AJM_CODEC_At9 && instance.at9.frameSamples != 0 &&
+            instance.at9.framesInSuperframe != 0) {
+          format->bitrate = instance.at9.superFrameSize * 8 *
+                            instance.at9.sampleRate /
+                            (instance.at9.frameSamples *
+                             instance.at9.framesInSuperframe);
+        }
+        format->unk1 = 0;
         currentSize += sizeof(AJMSidebandFormat);
       }
 
@@ -794,6 +854,9 @@ ajm_ioctl_start_batch_buffer(orbis::Thread *, AjmDevice *device,
               runJob.pSideband + currentSize);
           info->superFrameSize = instance.at9.superFrameSize;
           info->framesInSuperFrame = instance.at9.framesInSuperframe;
+          // Bytes left in the current superframe: what the next frame may
+          // need (next_frame_size).
+          info->unk0 = instance.at9.superFrameDataLeft;
           info->frameSamples = instance.at9.frameSamples;
           currentSize += sizeof(AJMAt9CodecInfoSideband);
         } else if (instance.codec == AJM_CODEC_MP3) {

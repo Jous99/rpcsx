@@ -266,4 +266,14 @@ inline std::int64_t receiveSocket(int hostFd, void *data, std::size_t size,
   }
   return count;
 }
+
+inline std::int64_t getSocketPeerProcessId(int hostFd) {
+  ULONG pid = 0;
+  DWORD size = 0;
+  if (::WSAIoctl(detail::toSocket(hostFd), SIO_AF_UNIX_GETPEERPID, nullptr, 0,
+                 &pid, sizeof(pid), &size, nullptr, nullptr) != 0) {
+    return -1;
+  }
+  return pid;
+}
 } // namespace rpcsx::host

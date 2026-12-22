@@ -6,6 +6,13 @@
 #include <chrono>
 #include <span>
 
+// RPCSX_TRACE_IPMI_EVF=1: log IPMI client event flag sets and successful
+// polls (how servers such as SceNetCtl signal callbacks to their clients).
+static bool ipmiTraceEvfEnabled() {
+  static const bool enabled = std::getenv("RPCSX_TRACE_IPMI_EVF") != nullptr;
+  return enabled;
+}
+
 orbis::ErrorCode orbis::ipmiCreateClient(Process *proc, void *clientImpl,
                                          const char *name,
                                          const IpmiCreateClientConfig &config,
@@ -1002,6 +1009,18 @@ orbis::sysIpmiClientInvokeSyncMethod(Thread *thread, ptr<uint> result, uint kid,
                     response.data.size(), _params.numOutData);
   }
 
+  // AutoMounter's external drive list (0x30022) comes back as 16 entries
+  // and a count; ShellUI's checkExternalHdd keeps room for only a few on its
+  // stack and smashed its canary. Copy just the `count` entries.
+  if (server->name == "SceAutoMounterIpc" && _params.method == 0x30022 &&
+      response.data.size() == 2 && response.data[1].size() >= 4) {
+    uint count;
+    std::memcpy(&count, response.data[1].data(), sizeof(count));
+    if (std::size_t(count) * 4 < response.data[0].size()) {
+      response.data[0].resize(std::size_t(count) * 4);
+    }
+  }
+
   for (std::size_t i = 0; i < response.data.size(); ++i) {
     if (response.data.size() > _params.numOutData) {
       ORBIS_LOG_ERROR(__FUNCTION__, "too many responses", response.data.size(),
@@ -1185,6 +1204,39 @@ orbis::SysResult orbis::sysIpmiSessionGetClientAppId(Thread *thread,
   return uwrite<uint>(result, 0);
 }
 
+// op 0x464, sceIpmiMgrGetClientProcTypeBySessionKid(sessionKid, &type).
+// Reports the client process's budget type (0 BigApp, 1 MiniApp, 2 System,
+// 3 NonGameMiniApp). It was unimplemented and left the output at 0, so
+// ShellCore's SceUserService rejected CreateUser from ShellUI with
+// SCE_USER_SERVICE_ERROR_INTERNAL (CE-32901-5) at the end of the initial
+// setup.
+orbis::SysResult orbis::sysIpmiSessionGetClientProcType(Thread *thread,
+                                                        ptr<uint> result,
+                                                        uint kid,
+                                                        ptr<void> params,
+                                                        uint64_t paramsSz) {
+  struct IpmiGetClientProcTypeParam {
+    ptr<uint> type;
+  };
+
+  if (paramsSz != sizeof(IpmiGetClientProcTypeParam)) {
+    return ErrorCode::INVAL;
+  }
+
+  auto session = g_context->ipmiMap.get(kid).cast<IpmiSession>();
+  if (session == nullptr || session->client == nullptr ||
+      session->client->process == nullptr) {
+    return ErrorCode::INVAL;
+  }
+
+  IpmiGetClientProcTypeParam _params;
+  ORBIS_RET_ON_ERROR(uread(_params, ptr<IpmiGetClientProcTypeParam>(params)));
+  ORBIS_RET_ON_ERROR(uwrite(
+      _params.type,
+      static_cast<uint>(session->client->process->budgetProcessType)));
+  return uwrite<uint>(result, 0);
+}
+
 orbis::SysResult orbis::sysIpmiSessionGetUserData(Thread *thread,
                                                   ptr<uint> result, uint kid,
                                                   ptr<void> params,
@@ -1353,13 +1405,25 @@ orbis::SysResult orbis::sysIpmiClientPollEventFlag(Thread *thread,
     return ErrorCode::INVAL;
   }
 
-  uint64_t patternSet;
-  ORBIS_RET_ON_ERROR(uread(patternSet, _params.pPatternSet));
+  // The pattern to test is the one passed in the parameters. pPatternSet is
+  // only the output: libSceNetCtl's sceNetCtlCheckCallback leaves it
+  // uninitialized, and polling with that garbage as the pattern (mode
+  // OR|CLEAR) consumed bits meant for other events, so callbacks such as
+  // "disconnect finished" were never delivered.
   auto &evf = client->eventFlags[_params.index];
-  auto waitResult = evf.tryWait(thread, _params.mode, patternSet);
+  auto waitResult = evf.tryWait(thread, _params.mode, _params.patternSet);
 
-  ORBIS_RET_ON_ERROR(uread(patternSet, _params.pPatternSet));
-  ORBIS_RET_ON_ERROR(uwrite(_params.pPatternSet, thread->evfResultPattern));
+  if (ipmiTraceEvfEnabled() && waitResult == ErrorCode{}) {
+    std::fprintf(stderr,
+                 "[ipmi-evf] poll pid %d client '%s' idx %u pattern %#lx -> "
+                 "%#lx\n",
+                 int(thread->tproc->pid), client->name.c_str(), _params.index,
+                 _params.patternSet, thread->evfResultPattern);
+  }
+
+  if (waitResult == ErrorCode{} && _params.pPatternSet != nullptr) {
+    ORBIS_RET_ON_ERROR(uwrite(_params.pPatternSet, thread->evfResultPattern));
+  }
   ORBIS_RET_ON_ERROR(uwrite(result, 0u));
   return SysResult::notAnError(waitResult);
 }
@@ -1396,6 +1460,12 @@ orbis::SysResult orbis::sysIpmiSessionSetEventFlag(Thread *thread,
 
   if (client->eventFlags.size() <= _params.index) {
     return ErrorCode::INVAL;
+  }
+
+  if (ipmiTraceEvfEnabled()) {
+    std::fprintf(stderr, "[ipmi-evf] set pid %d -> client '%s' idx %u |= %#lx\n",
+                 int(thread->tproc->pid), client->name.c_str(), _params.index,
+                 _params.patternSet);
   }
 
   auto &evf = client->eventFlags[_params.index];

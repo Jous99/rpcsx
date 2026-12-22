@@ -32,7 +32,10 @@ public:
 
   virtual void init() {}
   virtual void start() {}
-  virtual long write(void *buf, long len) { return -1; }
+  // The base device is an output with nothing attached (an unused HDMI or
+  // S/PDIF port): it takes all data and always has room. orbis_audiod keeps
+  // resetting a device that reports no room.
+  virtual long write(void *buf, long len) { return len; }
   virtual void stop() {}
   virtual void reset() {}
 
@@ -41,8 +44,17 @@ public:
   void setChannels(orbis::ushort channels);
   void setSampleSize(orbis::uint sampleSize = 0, orbis::uint sampleCount = 0);
 
-  virtual audio_buf_info getOSpace() { return {}; }
+  virtual audio_buf_info getOSpace() {
+    constexpr orbis::sint kFragments = 16;
+    return {
+        .fragments = kFragments,
+        .fragsize = mSampleCount,
+        .fragstotal = mSampleSize,
+        .bytes = kFragments * mSampleSize,
+    };
+  }
 };
 
-// The device that plays guest audio on this host (ALSA on Linux).
+// The device that plays guest audio on this host (ALSA on Linux, WASAPI on
+// Windows).
 AudioDevice *createHostAudioDevice();

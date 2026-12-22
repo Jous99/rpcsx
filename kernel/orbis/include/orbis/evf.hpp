@@ -24,6 +24,8 @@ struct EventFlag final {
   char name[32];
 
   bool isDeleted = false;
+  // The process that created it: only its delete wakes the waiters.
+  std::int32_t ownerPid = -1;
   std::uint8_t attrs = kEvfAttrMulti | kEvfAttrThFifo;
   std::atomic<unsigned> references{0};
   std::atomic<std::uint64_t> value{0};

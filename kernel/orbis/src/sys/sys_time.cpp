@@ -77,9 +77,21 @@ orbis::SysResult orbis::sys_clock_gettime(Thread *, clockid_t clock_id,
   case ClockId::ThreadCputimeId:
     result = getHostClock(rpcsx::host::Clock::ThreadCpuTime);
     break;
-  case ClockId::Proctime:
-    result = getHostClock(rpcsx::host::Clock::ProcessCpuTime);
+  case ClockId::Proctime: {
+    // Wall time since the process started (sceKernelGetProcessTime), not
+    // CPU time: Mono's Stopwatch reads it, and with CPU time an idle
+    // process's timed waits barely advanced.
+    static const auto start =
+        getHostClock(rpcsx::host::Clock::Monotonic);
+    auto now = getHostClock(rpcsx::host::Clock::Monotonic);
+    result.sec = now.sec - start.sec;
+    result.nsec = now.nsec - start.nsec;
+    if (result.nsec < 0) {
+      result.sec -= 1;
+      result.nsec += 1'000'000'000;
+    }
     break;
+  }
   case ClockId::Network:
     // TODO
     // ORBIS_LOG_ERROR("Unimplemented ClockId::Network");

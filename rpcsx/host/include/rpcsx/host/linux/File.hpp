@@ -176,4 +176,36 @@ inline void *mapFile(void *address, std::size_t size, int prot, bool shared,
 inline bool unmapFile(void *address, std::size_t size) {
   return ::munmap(address, size) == 0;
 }
+namespace detail {
+inline bool fileLockCommand(int hostFd, int command, std::uint64_t offset,
+                            std::uint64_t length, int &type) {
+  struct flock lock{};
+  lock.l_type = type == 0 ? F_UNLCK : type == 1 ? F_RDLCK : F_WRLCK;
+  lock.l_whence = SEEK_SET;
+  lock.l_start = static_cast<off_t>(offset);
+  lock.l_len = static_cast<off_t>(length);
+  if (::fcntl(hostFd, command, &lock) != 0) {
+    return false;
+  }
+  type = lock.l_type == F_UNLCK ? 0 : lock.l_type == F_RDLCK ? 1 : 2;
+  return true;
+}
+} // namespace detail
+
+inline bool lockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                     int type) {
+  if (detail::fileLockCommand(hostFd, F_SETLK, offset, length, type)) {
+    return true;
+  }
+  if (errno == EACCES) {
+    errno = EAGAIN;
+  }
+  return false;
+}
+
+inline bool canLockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                        int type) {
+  return detail::fileLockCommand(hostFd, F_GETLK, offset, length, type) &&
+         type == 0;
+}
 } // namespace rpcsx::host

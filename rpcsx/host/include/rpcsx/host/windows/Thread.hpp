@@ -39,6 +39,18 @@ inline bool interruptProcess(std::int64_t hostPid, int value) {
   return false;
 }
 
+// Ends a host process at once, as SIGKILL does.
+inline bool terminateProcess(std::int64_t hostPid) {
+  HANDLE process = OpenProcess(PROCESS_TERMINATE, FALSE,
+                               static_cast<DWORD>(hostPid));
+  if (process == nullptr) {
+    return false;
+  }
+  bool result = TerminateProcess(process, 9) != 0;
+  CloseHandle(process);
+  return result;
+}
+
 inline std::int64_t currentThreadId() { return GetCurrentThreadId(); }
 inline std::int64_t currentProcessId() { return GetCurrentProcessId(); }
 

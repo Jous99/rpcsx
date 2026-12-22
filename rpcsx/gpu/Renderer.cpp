@@ -261,6 +261,18 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
     ImageViewKey renderTargetInfo{};
     renderTargetInfo.type = gnm::TextureType::Dim2D;
     renderTargetInfo.pitch = vkViewPortScissor.extent.width;
+    // The image spans from x = 0 to the scissor's right edge, so its pitch
+    // must cover that whole width. The scissor's width alone is below it when
+    // the scissor starts at x > 0 (the time zone map in the initial setup
+    // draws at x = 916, 116 wide); the copy with bufferRowLength < width made
+    // the NVIDIA copy engine fault (Xid 39) and hang the GPU thread. Only that
+    // case changes: use the surface's real pitch (CB_COLOR_PITCH.TILE_MAX).
+    if (vkViewPortScissor.offset.x > 0) {
+      std::uint32_t imageWidth =
+          vkViewPortScissor.offset.x + vkViewPortScissor.extent.width;
+      std::uint32_t surfacePitch = ((cbColor.pitch & 0x7ff) + 1) * 8;
+      renderTargetInfo.pitch = std::max(surfacePitch, imageWidth);
+    }
     renderTargetInfo.readAddress = static_cast<std::uint64_t>(cbColor.base)
                                    << 8;
     renderTargetInfo.writeAddress = renderTargetInfo.readAddress;
@@ -538,7 +550,13 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
   cacheTag.buildDescriptors(descriptorSets[0]);
 
   pipe.scheduler.submit();
-  pipe.scheduler.afterSubmit([cacheTag = std::move(cacheTag)] {});
+  if (!Cache::asyncDraws()) {
+    pipe.scheduler.afterSubmit([cacheTag = std::move(cacheTag)] {});
+  }
+  // With async draws the tag is released when this function returns, after
+  // the draw's submit below; its pooled resources are recycled once the GPU
+  // is done (Cache::deferUntilGpuDone), so the next submit doesn't have to
+  // wait for the GPU just to destroy it.
 
   auto commandBuffer = pipe.scheduler.getCommandBuffer();
 
@@ -630,7 +648,9 @@ void amdgpu::draw(GraphicsPipe &pipe, int vmId, std::uint32_t firstVertex,
 
   vkCmdEndRendering(commandBuffer);
   pipe.scheduler.submit();
-  pipe.scheduler.wait();
+  if (!Cache::asyncDraws()) {
+    pipe.scheduler.wait();
+  }
 }
 
 void amdgpu::dispatch(Cache &cache, Scheduler &sched,
@@ -648,6 +668,12 @@ void amdgpu::dispatch(Cache &cache, Scheduler &sched,
                           pipelineLayout, 0, 1, &descriptorSet, 0, nullptr);
   vk::CmdBindShadersEXT(commandBuffer, 1, stages, &shader.handle);
   vkCmdDispatch(commandBuffer, groupCountX, groupCountY, groupCountZ);
+  if (Cache::asyncDraws()) {
+    // The tag's pooled resources are recycled once the GPU is done (see
+    // Cache::deferUntilGpuDone); no need to stall here.
+    sched.submit();
+    return;
+  }
   sched.afterSubmit([tag = std::move(tag)] {});
   sched.submit();
   sched.wait();

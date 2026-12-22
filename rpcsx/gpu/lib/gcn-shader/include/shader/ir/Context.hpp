@@ -23,6 +23,7 @@ class Context {
   std::forward_list<std::unique_ptr<NodeImpl>> mNodes;
   std::set<std::unique_ptr<LocationImpl>, UniqPtrCompare> mLocations;
   std::unique_ptr<UnknownLocationImpl> mUnknownLocation;
+  std::uint64_t mNextSerial = 1;
 
 public:
   Context() = default;
@@ -37,6 +38,7 @@ public:
       requires std::is_base_of_v<NodeImpl, typename T::underlying_type>;
     }
   T create(ArgsT &&...args) {
+    g_nextNodeSerial = mNextSerial++;
     auto result = new typename T::underlying_type(std::forward<ArgsT>(args)...);
     mNodes.emplace_front(std::unique_ptr<NodeImpl>{result});
     return T(result);

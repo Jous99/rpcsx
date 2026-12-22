@@ -6,6 +6,7 @@
 // standard streams (0, 1, 2) work as they do on Linux. Files are opened with
 // full sharing so they can be renamed or deleted while open, as on POSIX.
 
+#include <map>
 #include "rpcsx/host/windows/Windows.hpp"
 #include "rx/mem.hpp"
 #include <winsock2.h>
@@ -18,6 +19,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 #include <winioctl.h>
 
 namespace rpcsx::host {
@@ -95,6 +97,7 @@ inline constexpr int kSharedMemoryFdBase = 0x40000000;
 struct SharedMemory {
   HANDLE section = nullptr;
   std::uint64_t size = 0;
+  std::string name; // of the section, empty for an unnamed one
 };
 
 inline std::mutex sharedMemoryMutex;
@@ -117,11 +120,67 @@ inline bool findSharedMemory(int hostFd, SharedMemory &result) {
 
 // Pages are committed when they are first mapped, so a huge object only
 // costs the memory that is used.
-inline HANDLE createSection(std::uint64_t size) {
-  return CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr,
+inline HANDLE createSection(std::uint64_t size, const char *name = nullptr) {
+  return CreateFileMappingA(INVALID_HANDLE_VALUE, nullptr,
                             PAGE_EXECUTE_READWRITE | SEC_RESERVE,
                             static_cast<DWORD>(size >> 32),
-                            static_cast<DWORD>(size), nullptr);
+                            static_cast<DWORD>(size), name);
+}
+
+// On Linux a shared memory object is a file in a tmpfs directory, which
+// other host processes (the GPU process) open by its path. Here it is a
+// section named after the path.
+inline std::string sharedMemoryName(const char *path) {
+  std::uint64_t hash = 14695981039346656037ull; // FNV-1a
+  for (auto p = path; *p != 0; ++p) {
+    char c = *p == '\\' ? '/' : *p;
+    if (c >= 'A' && c <= 'Z') {
+      c = static_cast<char>(c - 'A' + 'a');
+    }
+    hash ^= static_cast<unsigned char>(c);
+    hash *= 1099511628211ull;
+  }
+
+  char name[64];
+  std::snprintf(name, sizeof(name), "Local\\rpcsx-shm-%016llx",
+                static_cast<unsigned long long>(hash));
+  return name;
+}
+
+inline std::uint64_t sectionSize(HANDLE section) {
+  struct SectionBasicInformation {
+    void *baseAddress;
+    ULONG allocationAttributes;
+    LARGE_INTEGER maximumSize;
+  };
+  using NtQuerySection = LONG(NTAPI *)(HANDLE, int, void *, ULONG, ULONG *);
+  static const auto query = reinterpret_cast<NtQuerySection>(
+      GetProcAddress(GetModuleHandleA("ntdll.dll"), "NtQuerySection"));
+
+  SectionBasicInformation info{};
+  if (query == nullptr || query(section, 0, &info, sizeof(info), nullptr) < 0) {
+    return 0;
+  }
+  return static_cast<std::uint64_t>(info.maximumSize.QuadPart);
+}
+
+inline int registerSharedMemory(SharedMemory memory) {
+  std::lock_guard lock(sharedMemoryMutex);
+  auto fd = nextSharedMemoryFd++;
+  sharedMemories[fd] = std::move(memory);
+  return fd;
+}
+
+// The shared memory object at `path`, if a host process of the session
+// created one; -1 otherwise.
+inline int openSharedMemory(const char *path) {
+  auto name = sharedMemoryName(path);
+  HANDLE section = OpenFileMappingA(FILE_MAP_ALL_ACCESS | FILE_MAP_EXECUTE,
+                                    FALSE, name.c_str());
+  if (section == nullptr) {
+    return -1;
+  }
+  return registerSharedMemory({section, sectionSize(section), name});
 }
 
 inline HANDLE osHandle(int hostFd) {
@@ -281,6 +340,12 @@ inline bool isWriteReady(int hostFd) {
 }
 
 inline int openFile(const char *path, unsigned flags, unsigned mode) {
+  if ((flags & kOpenTruncate) == 0) {
+    if (int fd = detail::openSharedMemory(path); fd >= 0) {
+      return fd;
+    }
+  }
+
   DWORD access = 0;
   int crtFlags = 0;
   switch (flags & kOpenAccessMask) {
@@ -355,6 +420,25 @@ inline int openFile(const char *path, unsigned flags, unsigned mode) {
   return fd;
 }
 
+namespace detail {
+// Windows locks belong to a handle and do not replace each other as POSIX
+// ones do. POSIX locks belong to the process and file: two descriptors of one
+// file never conflict (SQLite opens one database twice in a process). So the
+// locks of each file are taken through one handle of its own and tracked to
+// emulate that.
+struct FileLock {
+  std::uint64_t begin;
+  std::uint64_t end;
+  int type;
+};
+struct LockedFile {
+  HANDLE owner = nullptr;
+  std::vector<FileLock> held;
+};
+inline std::mutex fileLockMutex;
+inline std::map<std::pair<std::uint64_t, std::uint64_t>, LockedFile> fileLocks;
+} // namespace detail
+
 inline bool closeFile(int hostFd) {
   if (hostFd >= detail::kSharedMemoryFdBase) {
     std::lock_guard lock(detail::sharedMemoryMutex);
@@ -395,22 +479,29 @@ inline std::int64_t writeFile(int hostFd, std::span<const IoVec> buffers,
       });
 }
 
-inline int createSharedMemory(const char *, std::uint64_t size) {
-  // TODO(windows-port): name the section after the path so that other guest
-  // processes can open it.
+inline int createSharedMemory(const char *path, std::uint64_t size) {
+  auto name = detail::sharedMemoryName(path);
   HANDLE section = nullptr;
   if (size != 0) {
-    section = detail::createSection(size);
+    section = detail::createSection(size, name.c_str());
     if (section == nullptr) {
       detail::setErrnoFromLastError();
       return -1;
     }
   }
 
-  std::lock_guard lock(detail::sharedMemoryMutex);
-  auto fd = detail::nextSharedMemoryFd++;
-  detail::sharedMemories[fd] = {section, size};
-  return fd;
+  // An empty file at the path, for the code that waits for it to appear (the
+  // GPU process waits for the direct memory).
+  HANDLE marker = CreateFileA(path, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE |
+                                  FILE_SHARE_DELETE,
+                              nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL,
+                              nullptr);
+  if (marker != INVALID_HANDLE_VALUE) {
+    CloseHandle(marker);
+  }
+
+  return detail::registerSharedMemory({section, size, std::move(name)});
 }
 
 inline bool truncateFile(int hostFd, std::uint64_t size) {
@@ -425,19 +516,33 @@ inline bool truncateFile(int hostFd, std::uint64_t size) {
       return false;
     }
 
+    // The old section goes first, so that its name is free for the new one
+    // unless another process still has it open.
+    if (it->second.section != nullptr) {
+      CloseHandle(it->second.section);
+      it->second.section = nullptr;
+    }
+
+    auto &name = it->second.name;
     HANDLE section = nullptr;
     if (size != 0) {
-      section = detail::createSection(size);
+      section = detail::createSection(size, name.empty() ? nullptr
+                                                         : name.c_str());
       if (section == nullptr) {
         detail::setErrnoFromLastError();
         return false;
       }
+      if (!name.empty() && GetLastError() == ERROR_ALREADY_EXISTS) {
+        std::fprintf(stderr,
+                     "rpcsx: shared memory %s is still open elsewhere, it "
+                     "keeps its contents\n",
+                     name.c_str());
+        size = detail::sectionSize(section);
+      }
     }
 
-    if (it->second.section != nullptr) {
-      CloseHandle(it->second.section);
-    }
-    it->second = {section, size};
+    it->second.section = section;
+    it->second.size = size;
     return true;
   }
 
@@ -600,9 +705,13 @@ inline void *mapFileFixed(void *address, std::size_t size, int prot,
     return address;
   }
 
+  // Only whole pages of the file can be views: a view of a section must not
+  // pass its end, and the section of a file is as long as the file. The last
+  // partial page is a copy.
+  // shortcut: writes to that last page of a shared mapping do not reach the
+  // file; make the section longer (extending a writable file) if that matters.
   auto page = rx::mem::pageSize;
-  std::size_t fileLength =
-      std::min<std::uint64_t>(size, (available + page - 1) / page * page);
+  std::size_t fileLength = std::min<std::uint64_t>(size, available / page * page);
 
   if (fileLength != 0) {
     auto section =
@@ -627,11 +736,21 @@ inline void *mapFileFixed(void *address, std::size_t size, int prot,
 
   // Past the end of the file Linux raises SIGBUS; here the pages read as
   // zeros.
-  if (fileLength < size &&
-      rx::mem::map(static_cast<char *>(address) + fileLength,
-                   size - fileLength, prot, 0) == rx::mem::kMapFailed) {
-    setErrnoFromLastError();
-    return nullptr;
+  if (fileLength < size) {
+    auto tail = static_cast<char *>(address) + fileLength;
+    if (rx::mem::map(tail, size - fileLength,
+                     rx::mem::kProtRead | rx::mem::kProtWrite,
+                     0) == rx::mem::kMapFailed) {
+      setErrnoFromLastError();
+      return nullptr;
+    }
+    auto toRead = std::min<std::uint64_t>(size, available) - fileLength;
+    if (toRead != 0 &&
+        readFile(hostFd, tail, toRead,
+                 static_cast<std::int64_t>(offset + fileLength)) < 0) {
+      return nullptr;
+    }
+    rx::mem::protect(tail, size - fileLength, prot);
   }
 
   return address;
@@ -738,7 +857,7 @@ inline bool adoptInheritedFd(void *parentProcess, const InheritedFd &entry) {
 
   if (entry.fd >= detail::kSharedMemoryFdBase) {
     std::lock_guard lock(detail::sharedMemoryMutex);
-    detail::sharedMemories[entry.fd] = {handle, entry.size};
+    detail::sharedMemories[entry.fd] = {handle, entry.size, {}};
     detail::nextSharedMemoryFd =
         std::max(detail::nextSharedMemoryFd, entry.fd + 1);
     return true;
@@ -758,6 +877,142 @@ inline bool adoptInheritedFd(void *parentProcess, const InheritedFd &entry) {
       return false;
     }
   }
+  return true;
+}
+namespace detail {
+inline bool lockRange(HANDLE handle, std::uint64_t begin, std::uint64_t end,
+                      int type) {
+  OVERLAPPED overlapped{};
+  overlapped.Offset = static_cast<DWORD>(begin);
+  overlapped.OffsetHigh = static_cast<DWORD>(begin >> 32);
+  auto size = end - begin;
+  DWORD flags = LOCKFILE_FAIL_IMMEDIATELY |
+                (type == 2 ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+  return LockFileEx(handle, flags, 0, static_cast<DWORD>(size),
+                    static_cast<DWORD>(size >> 32), &overlapped);
+}
+
+inline void unlockRange(HANDLE handle, std::uint64_t begin,
+                        std::uint64_t end) {
+  OVERLAPPED overlapped{};
+  overlapped.Offset = static_cast<DWORD>(begin);
+  overlapped.OffsetHigh = static_cast<DWORD>(begin >> 32);
+  auto size = end - begin;
+  UnlockFileEx(handle, 0, static_cast<DWORD>(size),
+               static_cast<DWORD>(size >> 32), &overlapped);
+}
+
+inline std::uint64_t lockEnd(std::uint64_t offset, std::uint64_t length) {
+  // Windows cannot lock the very last byte offset; POSIX "to the end".
+  constexpr std::uint64_t kMax = ~std::uint64_t(0) >> 1;
+  return length == 0 || length > kMax - offset ? kMax : offset + length;
+}
+} // namespace detail
+
+namespace detail {
+// The lock state of hostFd's file, or nullptr with errno set. Call with
+// fileLockMutex held.
+inline LockedFile *lockedFile(int hostFd) {
+  HANDLE handle = osHandle(hostFd);
+  BY_HANDLE_FILE_INFORMATION info;
+  if (handle == INVALID_HANDLE_VALUE ||
+      !GetFileInformationByHandle(handle, &info)) {
+    errno = EBADF;
+    return nullptr;
+  }
+  auto &file = fileLocks[{info.dwVolumeSerialNumber,
+                          (std::uint64_t(info.nFileIndexHigh) << 32) |
+                              info.nFileIndexLow}];
+  if (file.owner == nullptr &&
+      !DuplicateHandle(GetCurrentProcess(), handle, GetCurrentProcess(),
+                       &file.owner, 0, FALSE, DUPLICATE_SAME_ACCESS)) {
+    file.owner = nullptr;
+    errno = EBADF;
+    return nullptr;
+  }
+  return &file;
+}
+} // namespace detail
+
+inline bool lockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                     int type) {
+  auto begin = offset;
+  auto end = detail::lockEnd(offset, length);
+  std::lock_guard guard(detail::fileLockMutex);
+  auto file = detail::lockedFile(hostFd);
+  if (file == nullptr) {
+    return false;
+  }
+  HANDLE handle = file->owner;
+  auto &held = file->held;
+
+  // Release this process's locks on the range, keeping the parts outside.
+  std::vector<detail::FileLock> removed;
+  std::vector<detail::FileLock> kept;
+  for (auto &lock : held) {
+    if (lock.end <= begin || lock.begin >= end) {
+      kept.push_back(lock);
+      continue;
+    }
+    detail::unlockRange(handle, lock.begin, lock.end);
+    removed.push_back(lock);
+    if (lock.begin < begin &&
+        detail::lockRange(handle, lock.begin, begin, lock.type)) {
+      kept.push_back({lock.begin, begin, lock.type});
+    }
+    if (lock.end > end && detail::lockRange(handle, end, lock.end, lock.type)) {
+      kept.push_back({end, lock.end, lock.type});
+    }
+  }
+
+  if (type != 0 && !detail::lockRange(handle, begin, end, type)) {
+    // Put back what was held on the range, as a failed F_SETLK changes
+    // nothing.
+    for (auto &lock : removed) {
+      auto partBegin = std::max(lock.begin, begin);
+      auto partEnd = std::min(lock.end, end);
+      if (detail::lockRange(handle, partBegin, partEnd, lock.type)) {
+        kept.push_back({partBegin, partEnd, lock.type});
+      }
+    }
+    held = std::move(kept);
+    errno = EAGAIN;
+    return false;
+  }
+
+  if (type != 0) {
+    kept.push_back({begin, end, type});
+  }
+  held = std::move(kept);
+  return true;
+}
+
+inline bool canLockFile(int hostFd, std::uint64_t offset, std::uint64_t length,
+                        int type) {
+  if (type == 0) {
+    return true;
+  }
+
+  auto begin = offset;
+  auto end = detail::lockEnd(offset, length);
+  std::lock_guard guard(detail::fileLockMutex);
+  auto file = detail::lockedFile(hostFd);
+  if (file == nullptr) {
+    return true;
+  }
+  for (auto &lock : file->held) {
+    if (lock.begin < end && lock.end > begin) {
+      // shortcut: a range this process locks counts as free, without
+      // checking other processes on it; SQLite only asks about ranges it
+      // does not hold.
+      return true;
+    }
+  }
+
+  if (!detail::lockRange(file->owner, begin, end, type)) {
+    return false;
+  }
+  detail::unlockRange(file->owner, begin, end);
   return true;
 }
 } // namespace rpcsx::host
